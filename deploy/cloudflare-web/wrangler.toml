@@ -1,0 +1,8 @@
+# NeuroMesh web UI as static assets (Workers Static Assets; Wrangler >= 4.1xx also routes `wrangler pages deploy` here).
+# Build first (VITE_* are baked in):  VITE_SIGNALING_URL=wss://... npm run build
+# Deploy:  npx wrangler deploy -c deploy/cloudflare-web/wrangler.toml
+name = "neuromesh"
+compatibility_date = "2026-10-01"
+
+[assets]
+directory = "../../dist/web"

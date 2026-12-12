@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#F5F5F7" />
+    <meta name="color-scheme" content="light" />
+    <!-- No Referer on any request: model hosts (Hugging Face answers 404 without CORS headers to a *.workers.dev
+         Referer), signaling and STUN/TURN never learn which page or room the user is on. -->
+    <meta name="referrer" content="no-referrer" />
+    <meta name="description" content="NeuroMesh — 手元の端末をつないで、ひとつの LLM を動かす。入力・出力テキストは自端末のみ保持（中間活性値のみ分散）。" />
+    <title>NeuroMesh</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23007AFF'/%3E%3Cg fill='%23fff'%3E%3Ccircle cx='16' cy='9' r='3'/%3E%3Ccircle cx='9' cy='22' r='3'/%3E%3Ccircle cx='23' cy='22' r='3'/%3E%3C/g%3E%3Cpath d='M16 9 9 22h14z' fill='none' stroke='%23fff' stroke-width='1.6'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside id="sidebar" class="sidebar" aria-label="サイドバー">
+        <div class="sb-head">
+          <div class="logo">
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="logo-mark">
+              <rect width="24" height="24" rx="6" fill="#007AFF" />
+              <path d="M12 6.5 6.8 16.5h10.4z" fill="none" stroke="#fff" stroke-width="1.3" stroke-linejoin="round" />
+              <circle cx="12" cy="6.5" r="2.1" fill="#fff" />
+              <circle cx="6.8" cy="16.5" r="2.1" fill="#fff" />
+              <circle cx="17.2" cy="16.5" r="2.1" fill="#fff" />
+            </svg>
+            <span class="logo-text">NeuroMesh</span>
+          </div>
+          <div class="segment" role="tablist" aria-label="モード">
+            <button type="button" role="tab" id="mode-chat" class="seg-btn" aria-selected="true" aria-controls="chat-mode">Chat</button>
+            <button type="button" role="tab" id="mode-contribute" class="seg-btn" aria-selected="false" aria-controls="contribute-mode">Contribute</button>
+          </div>
+        </div>
+
+        <div class="sb-scroll">
+          <section class="sb-section" aria-labelledby="pools-h">
+            <h2 id="pools-h" class="sb-label">Public Pools</h2>
+            <ul id="pools" class="room-list pool-list"></ul>
+          </section>
+
+          <section class="sb-section" aria-labelledby="rooms-h">
+            <div class="sb-section-head">
+              <h2 id="rooms-h" class="sb-label">Rooms</h2>
+              <button id="new-room" type="button" class="icon-btn" title="新しいルーム" aria-label="新しいルームを作成">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+              </button>
+            </div>
+            <ul id="rooms" class="room-list"></ul>
+          </section>
+
+          <section class="sb-section" aria-labelledby="devices-h">
+            <h2 id="devices-h" class="sb-label">Connected Devices</h2>
+            <ul id="devices" class="device-list"></ul>
+          </section>
+
+          <section class="sb-section" aria-labelledby="model-h">
+            <h2 id="model-h" class="sb-label">Model</h2>
+            <div id="model-info" class="model-info"></div>
+            <label class="field">
+              <span class="field-label">モデル</span>
+              <select id="model-preset"></select>
+            </label>
+            <p id="model-preset-desc" class="field-hint"></p>
+            <label class="field" id="model-custom-field" hidden>
+              <span class="field-label">manifest.json URL（HF resolve URL / R2・HTTPS / このハブのパス）</span>
+              <input id="model-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/manifest.json" />
+            </label>
+            <p id="model-cross-warn" class="field-hint field-warn" role="note" hidden></p>
+            <details class="settings">
+              <summary>詳細設定</summary>
+              <label class="field">
+                <span class="field-label">ICE servers（JSON・任意の TURN）</span>
+                <textarea id="ice-servers" rows="3" autocomplete="off" spellcheck="false" placeholder='[{"urls":"turn:turn.example.com:3478","username":"…","credential":"…"}]'></textarea>
+              </label>
+              <p id="ice-note" class="field-hint">既定は Google STUN。TURN の認証情報はこの端末の localStorage にだけ保存されます。</p>
+              <label class="field">
+                <span class="field-label">活性化 codec</span>
+                <select id="codec">
+                  <option value="auto" selected>自動（モデルに合わせる）</option>
+                  <option value="q8o">q8o — int8 + 外れ値</option>
+                  <option value="f16">f16 — 半精度</option>
+                  <option value="f32">f32 — ロスレス</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">投機デコード</span>
+                <select id="spec">
+                  <option value="ngram" selected>n-gram（最大 K=4・自動）</option>
+                  <option value="ngram-fixed">n-gram（常に K=4）</option>
+                  <option value="off">オフ</option>
+                </select>
+              </label>
+              <div class="field">
+                <span class="field-label">互助設定</span>
+                <div id="lend-settings-slot"></div>
+                <p class="field-hint">Contribute で参加している間、この量を上限に層を引き受けます。貸出量 × 時間と処理したトークンでクレジットが貯まり、混雑時に自分の質問が優先されます。</p>
+              </div>
+              <label class="field">
+                <span class="field-label">最大生成トークン</span>
+                <input id="max-new" type="number" min="1" max="8192" step="1" value="256" />
+              </label>
+            </details>
+          </section>
+        </div>
+
+        <div class="sb-foot">
+          <div id="credit" class="credit" aria-live="polite" title="貸し出した GPU メモリ × 時間と処理トークンから、サーバーが計算したクレジット（ログイン不要・この端末だけの匿名トークン）"></div>
+          <div class="privacy-badge" title="入力・出力テキストは自端末のみ保持（中間活性値のみ分散）。中間活性値は暗号化されていません。">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 3 3.5v4c0 3.2 2.1 5.6 5 7 2.9-1.4 5-3.8 5-7v-4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" /><path d="m5.8 8 1.6 1.6L10.4 6.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <div>
+              <div class="pb-title">Split-Privacy 有効</div>
+              <div class="pb-sub">入力・出力テキストは自端末のみ保持（中間活性値のみ分散）</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+      <div id="scrim" class="scrim" hidden></div>
+
+      <div class="main">
+        <header class="toolbar">
+          <div class="tb-left">
+            <button id="menu" type="button" class="icon-btn menu-btn" aria-label="メニュー" aria-controls="sidebar" aria-expanded="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+            </button>
+            <span id="room-name" class="room-name"></span>
+          </div>
+          <button id="mesh-pill" type="button" class="status-pill" popovertarget="inspector" aria-haspopup="dialog">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="pill-text" class="pill-text mono"></span>
+          </button>
+          <div class="tb-right">
+            <button id="new-chat" type="button" class="icon-btn" title="新しい会話" aria-label="新しい会話">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M9 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16h9a1.5 1.5 0 0 0 1.5-1.5V11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M14.2 3.6a1.4 1.4 0 0 1 2 2L10 11.8 7.5 12.5l.7-2.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="add-device" type="button" class="btn btn-primary btn-add">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
+              <span class="btn-add-label">Add Device</span>
+            </button>
+          </div>
+        </header>
+
+        <div id="warnings" class="warnings" role="alert" hidden></div>
+
+        <section id="chat-mode" class="mode chat-mode" role="tabpanel" aria-labelledby="mode-chat">
+          <div id="chat-scroll" class="chat-scroll">
+            <div class="chat-col">
+              <div id="welcome" class="welcome">
+                <h1 class="welcome-title">この端末を起点に、ひとつの LLM を。</h1>
+                <p class="welcome-sub">参加した端末に中間層を割り当て、トークン化・先頭と末尾の層・サンプリングはこの端末で行います。</p>
+                <div class="card start-card">
+                  <div id="start-summary" class="start-summary"></div>
+                  <button id="start" type="button" class="btn btn-primary btn-lg">メッシュを開始</button>
+                </div>
+              </div>
+              <div id="chat" class="chat-view"></div>
+            </div>
+          </div>
+          <div class="composer-wrap">
+            <form id="chat-form" class="composer" autocomplete="off">
+              <textarea id="prompt" rows="1" placeholder="メッセージを入力" aria-label="メッセージ"></textarea>
+              <button id="send" type="submit" class="send-btn" aria-label="送信">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </button>
+              <button id="stop" type="button" class="send-btn stop-btn" aria-label="生成を停止" hidden>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor" /></svg>
+              </button>
+            </form>
+            <p id="status" class="status-line" role="status" aria-live="polite"></p>
+          </div>
+        </section>
+
+        <section id="contribute-mode" class="mode contribute-mode" role="tabpanel" aria-labelledby="mode-contribute" hidden>
+          <div id="contribute" class="contribute-wrap"></div>
+        </section>
+      </div>
+    </div>
+
+    <div id="inspector" class="inspector" popover aria-label="Mesh Inspector">
+      <div class="insp-head">
+        <h2>Mesh Inspector</h2>
+        <button type="button" class="icon-btn" popovertarget="inspector" popovertargetaction="hide" aria-label="閉じる">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+        </button>
+      </div>
+      <div id="insp-body" class="insp-body"></div>
+    </div>
+
+    <dialog id="add-dialog" class="add-dialog" aria-labelledby="add-h">
+      <form method="dialog" class="add-inner">
+        <div class="add-head">
+          <h2 id="add-h">デバイスを追加</h2>
+          <button type="submit" class="icon-btn" aria-label="閉じる">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+          </button>
+        </div>
+        <p class="add-sub">参加する端末でこの QR を読み取るか、リンクを開いて「参加」を押します。参加端末には中間層の重みと中間活性値だけが届きます。</p>
+        <div id="qr" class="qr"></div>
+        <label class="field">
+          <span class="field-label">招待リンク</span>
+          <span class="copy-row">
+            <input id="invite-link" type="text" readonly />
+            <button id="copy-invite" type="button" class="btn btn-secondary">コピー</button>
+          </span>
+        </label>
+        <div class="field">
+          <span class="field-label">ルームコード</span>
+          <div class="copy-row">
+            <code id="room-code" class="room-code mono"></code>
+            <button id="copy-code" type="button" class="btn btn-secondary">コピー</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

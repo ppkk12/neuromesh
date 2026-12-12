@@ -1,0 +1,23 @@
+# NeuroMesh signaling Worker.  Deploy:  npx wrangler deploy -c deploy/cloudflare-signaling/wrangler.toml
+name = "neuromesh-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+
+# On a custom domain, route the same path as the Node server (/signal) plus /health and /turn-credentials, e.g.
+# routes = [{ pattern = "signal.example.com/*", zone_name = "example.com" }]
+# Without routes the Worker is served at https://neuromesh-signaling.<account>.workers.dev (wss://.../signal).
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "SignalingRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingRoom"]
+
+[vars]
+# Browser origins allowed to call /turn-credentials ("*" = any). Set this to your Pages origin in production.
+ALLOWED_ORIGINS = "*"
+# TURN_TTL_SECONDS = "3600"
+# Secrets (never put them here):  wrangler secret put TURN_KEY_ID ; wrangler secret put TURN_KEY_API_TOKEN
+# ALLOW_LIMIT_OVERRIDE must stay unset: it exists only for the test suite (wrangler dev --var ALLOW_LIMIT_OVERRIDE:1).

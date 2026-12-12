@@ -1,0 +1,5 @@
+{
+  "bos_token_id": 500,
+  "eos_token_id": 501,
+  "pad_token_id": 0
+}
