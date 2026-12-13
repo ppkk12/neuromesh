@@ -1,38 +1,34 @@
 {
   "name": "neuromesh",
-  "version": "0.1.0",
-  "description": "Split-Privacy hybrid (native + browser WebGPU) WebRTC P2P distributed LLM inference engine",
-  "main": "dist/index.js",
-  "scripts": {
-    "build": "tsc -p tsconfig.json --noEmit && vite build",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run",
-    "test:unit": "vitest run tests/unit",
-    "test:dist": "vitest run tests/integration",
-    "signal": "tsx src/server/main.ts",
-    "node": "tsx src/node/cli.ts",
-    "convert": "tsx tools/convert.ts",
-    "convert-gguf": "tsx tools/convert-gguf.ts",
-    "bench": "tsx tools/bench.ts",
-    "test:e2e": "vitest run tests/e2e",
-    "hub": "vite build && tsx src/server/main.ts --web dist/web --models models",
-    "test:cf-signaling": "node deploy/cloudflare-signaling/run-tests.mjs",
-    "typecheck:worker": "tsc --noEmit -p deploy/cloudflare-signaling/tsconfig.json",
-    "cf:dev": "wrangler dev -c deploy/cloudflare-signaling/wrangler.toml",
-    "cf:deploy": "wrangler deploy -c deploy/cloudflare-signaling/wrangler.toml",
-    "deploy": "npm run build && wrangler deploy",
-    "preview": "npm run build && wrangler dev",
-    "web:deploy": "wrangler deploy -c deploy/cloudflare-web/wrangler.toml"
-  },
+  "version": "2.0.0",
+  "description": "Free distributed pool for DeepSeek-V4.1-Flash-1017 Uncensored: native llama.cpp workers, Cloudflare Durable Objects WSS relay, web chat UI",
   "license": "MIT",
   "type": "module",
+  "private": true,
+  "bin": {
+    "neuromesh-worker": "dist/cli/neuromesh-worker.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run typecheck && vite build && node cli/build.mjs",
+    "build:cli": "node cli/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:worker": "tsc --noEmit -p worker/tsconfig.json",
+    "test": "vitest run tests/unit",
+    "test:worker": "node tests/run-workerd.mjs tests/worker",
+    "test:e2e": "node tests/run-workerd.mjs tests/e2e",
+    "test:all": "npm run typecheck && npm run typecheck:worker && npm run build && npm test && npm run test:worker && npm run test:e2e",
+    "worker": "tsx cli/main.ts",
+    "dev": "vite",
+    "cf:dev": "wrangler dev -c worker/wrangler.toml",
+    "deploy": "npm run build && wrangler deploy -c worker/wrangler.toml"
+  },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.72.1",
     "@cloudflare/workers-types": "^5.20261209.1",
     "@types/node": "^26.6.12",
     "@types/qrcode": "^1.5.6",
-    "@types/ws": "^8.18.2",
-    "@webgpu/types": "^0.1.74",
     "playwright-core": "^1.65.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
@@ -41,12 +37,6 @@
     "wrangler": "^4.173.1"
   },
   "dependencies": {
-    "qrcode": "^1.5.4",
-    "webgpu": "^0.6.2",
-    "ws": "^8.23.2"
-  },
-  "private": true,
-  "optionalDependencies": {
-    "node-datachannel": "^0.33.7"
+    "qrcode": "^1.5.4"
   }
 }

@@ -1,0 +1,157 @@
+/**
+ * neuromesh-worker: native worker and local API bridge for the NeuroMesh DeepSeek pool.
+ *
+ *   neuromesh-worker start --token <credit token> [--llama-url http://127.0.0.1:8080 | --model <gguf> ...]
+ *   neuromesh-worker serve --token <credit token> [--port 11435]
+ *   neuromesh-worker rpc   [--bin rpc-server] [--host 0.0.0.0] [--port 50052]
+ *   neuromesh-worker models
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { MODEL_LABEL, RECOMMENDED_MODELS } from '../src/pool/constants.js';
+import { poolWsUrl } from '../src/pool/client.js';
+import { CREDIT_TOKEN_RE, newCreditToken } from '../src/pool/protocol.js';
+import { spawnLlama } from './llama.js';
+import { startServe } from './serve.js';
+import { detectVramGiB, ramGiB } from './sysinfo.js';
+import { runWorker } from './worker.js';
+import { type Flags, parseArgs } from './args.js';
+
+export const VERSION = '2.0.0';
+const DEFAULT_SERVER = process.env.NEUROMESH_SERVER ?? 'https://neuromesh-pool.q7xk.workers.dev';
+
+const str = (f: Flags, k: string): string | undefined => (typeof f[k] === 'string' ? (f[k] as string) : undefined);
+const int = (f: Flags, k: string): number | undefined => {
+  const v = str(f, k);
+  return v !== undefined && Number.isFinite(Number(v)) ? Math.floor(Number(v)) : undefined;
+};
+const log = (s: string) => console.log(`[${new Date().toLocaleTimeString()}] ${s}`);
+
+/** --token, NEUROMESH_TOKEN, or a token saved by an earlier run (created on first use) */
+function tokenOf(f: Flags): string {
+  const t = str(f, 'token') ?? process.env.NEUROMESH_TOKEN;
+  if (t) {
+    if (!CREDIT_TOKEN_RE.test(t)) throw new Error('--token must be 32-64 characters of [A-Za-z0-9_-] (copy it from the Contribute page)');
+    return t;
+  }
+  const dir = path.join(os.homedir(), '.neuromesh');
+  const file = path.join(dir, 'token');
+  if (existsSync(file)) {
+    const saved = readFileSync(file, 'utf8').trim();
+    if (CREDIT_TOKEN_RE.test(saved)) return saved;
+  }
+  const fresh = newCreditToken();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, fresh, { mode: 0o600 });
+  log(`no --token given: created a new credit token in ${file} (link it to your phone from the web UI's credit card)`);
+  return fresh;
+}
+
+const HELP = `neuromesh-worker ${VERSION} — ${MODEL_LABEL} pool (llama.cpp)
+
+Worker (lend this PC):
+  neuromesh-worker start --token <credit token> [options]
+    --server <url>        pool URL (default ${DEFAULT_SERVER})
+    --llama-url <url>     use a running llama-server (e.g. http://127.0.0.1:8080)
+    --model <gguf>        or start llama-server here with this model (first shard of a split)
+    --llama-bin <path>    llama-server binary (default: llama-server on PATH)
+    --ctx <n>             context per slot (default 16384)     --slots <n>   parallel slots (default 1)
+    --ngl <n>             GPU layers (default 99)              --n-cpu-moe <n>  keep n layers' experts in RAM
+    --rpc-peers h:p,...   span llama.cpp rpc-server peers (other PCs: run "neuromesh-worker rpc" there)
+    --vram <GiB> --ram <GiB>   declared memory (default: detected)
+    --llama-args "<...>"  extra llama-server arguments         --verbose   show llama-server's load log
+
+API bridge (SillyTavern / Cline / Claude Code):
+  neuromesh-worker serve --token <credit token> [--port 11435] [--host 127.0.0.1] [--api-key <key>]
+    OpenAI:    base URL http://127.0.0.1:11435/v1   model deepseek-v4.1-flash-uncensored
+    Anthropic: ANTHROPIC_BASE_URL=http://127.0.0.1:11435
+
+RPC helper (an extra PC that only lends memory to another PC's llama-server):
+  neuromesh-worker rpc [--bin rpc-server] [--host 0.0.0.0] [--port 50052]
+
+  neuromesh-worker models      recommended GGUF downloads
+
+Zero-log: prompts and outputs are never printed or saved by this program.`;
+
+function printModels(): void {
+  console.log(`Recommended ${MODEL_LABEL} GGUF builds (mainline llama.cpp b12017+):\n`);
+  for (const m of RECOMMENDED_MODELS) {
+    console.log(`  ${m.repo}  (${m.sizeGB} GB)\n    ${m.note}\n    llama-server -m ${m.file} --jinja -ngl 99\n`);
+  }
+  console.log('  download:  hf download <repo> --local-dir ./DeepSeek-V4.1');
+}
+
+async function main(argv: string[]): Promise<void> {
+  const { cmd, flags } = parseArgs(argv);
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h' || flags.help) return console.log(HELP);
+  if (cmd === 'version' || cmd === '--version') return console.log(VERSION);
+  if (cmd === 'models') return printModels();
+  const serverBase = str(flags, 'server') ?? DEFAULT_SERVER;
+
+  if (cmd === 'start') {
+    const token = tokenOf(flags);
+    const rpcPeers = (str(flags, 'rpc-peers') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    let llamaUrl = str(flags, 'llama-url');
+    const model = str(flags, 'model');
+    const slots = int(flags, 'slots') ?? 1;
+    if (!llamaUrl) {
+      if (!model) throw new Error('give --llama-url <running llama-server> or --model <gguf> (see: neuromesh-worker models)');
+      const port = int(flags, 'llama-port') ?? 18080 + Math.floor(Math.random() * 1000);
+      log(`starting llama-server (${path.basename(model)}${rpcPeers.length ? ` + ${rpcPeers.length} RPC peer(s)` : ''}) — a large model can take minutes to load…`);
+      const extra = (str(flags, 'llama-args') ?? '').split(/\s+/).filter(Boolean);
+      const nCpuMoe = int(flags, 'n-cpu-moe');
+      const sp = await spawnLlama({
+        bin: str(flags, 'llama-bin') ?? 'llama-server', model, port, ctx: int(flags, 'ctx') ?? 16384, slots,
+        ngl: int(flags, 'ngl') ?? 99, rpcPeers, extra, showLog: flags.verbose === true, ...(nCpuMoe !== undefined ? { nCpuMoe } : {}),
+      }, (l) => console.log(`  llama | ${l}`));
+      llamaUrl = sp.url;
+      log(`llama-server ready on ${llamaUrl}`);
+    } else if (rpcPeers.length) {
+      log('note: with --llama-url, pass --rpc to that llama-server yourself (--rpc-peers is only counted here)');
+    }
+    const w = runWorker({
+      server: poolWsUrl(serverBase, 'worker'), token, llamaUrl: llamaUrl.replace(/\/+$/, ''),
+      vramGiB: Number(str(flags, 'vram') ?? detectVramGiB()), ramGiB: Number(str(flags, 'ram') ?? ramGiB()),
+      ...(int(flags, 'ctx') !== undefined && flags['llama-url'] ? { ctx: int(flags, 'ctx')! } : {}),
+      ...(flags['llama-url'] && int(flags, 'slots') !== undefined ? { slots } : {}),
+      rpcPeers: rpcPeers.length, version: VERSION, verbose: flags.verbose === true, log,
+    });
+    const bye = () => { w.stop(); process.exit(0); };
+    process.on('SIGINT', bye);
+    process.on('SIGTERM', bye);
+    return;
+  }
+
+  if (cmd === 'serve') {
+    const token = tokenOf(flags);
+    await startServe({
+      server: poolWsUrl(serverBase, 'client'), token, host: str(flags, 'host') ?? '127.0.0.1', port: int(flags, 'port') ?? 11435,
+      ...(str(flags, 'api-key') ? { apiKey: str(flags, 'api-key')! } : {}), log,
+    });
+    return;
+  }
+
+  if (cmd === 'rpc') {
+    const bin = str(flags, 'bin') ?? 'rpc-server';
+    const host = str(flags, 'host') ?? '0.0.0.0';
+    const port = int(flags, 'port') ?? 50052;
+    const args = ['-H', host, '-p', String(port), ...(str(flags, 'args') ?? '').split(/\s+/).filter(Boolean)];
+    const lan = Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => i!.address);
+    log(`starting ${bin} ${args.join(' ')}`);
+    log(`on the main PC add:  --rpc-peers ${lan.map((a) => `${a}:${port}`).join(',') || `<this-pc>:${port}`}`);
+    log('warning: llama.cpp RPC has no authentication — use it on a trusted LAN only, never expose the port to the internet');
+    const p = spawn(bin, args, { stdio: 'inherit', windowsHide: true });
+    p.on('exit', (c) => process.exit(c ?? 0));
+    return;
+  }
+
+  console.log(HELP);
+  process.exitCode = 1;
+}
+
+main(process.argv.slice(2)).catch((e: unknown) => {
+  console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+  process.exit(1);
+});

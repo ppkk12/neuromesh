@@ -1,0 +1,85 @@
+/**
+ * Local persistence (IndexedDB, this browser only): conversations and presets. Nothing here is sent anywhere;
+ * `wipeConversations()` is the one-click "erase all history".
+ */
+export interface Msg {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  /** generation stopped early (cancel / error) */
+  partial?: boolean;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  presetId: string;
+  messages: Msg[];
+  updatedAt: number;
+}
+
+export interface Preset {
+  id: string;
+  name: string;
+  system: string;
+  temperature: number;
+  maxTokens: number;
+  reasoning: boolean;
+  /** first assistant message of a character card */
+  greeting?: string;
+  /** small data: URL (character card image) */
+  avatar?: string;
+  builtin?: boolean;
+}
+
+export const BUILTIN_PRESETS: Preset[] = [
+  { id: 'general', name: '汎用アシスタント', system: 'あなたは有能で率直なアシスタントです。ユーザーの言語で、正確かつ簡潔に答えてください。', temperature: 0.6, maxTokens: 2048, reasoning: false, builtin: true },
+  { id: 'coding', name: 'コーディング', system: 'You are an expert software engineer. Answer with correct, complete, runnable code in fenced code blocks, then a short explanation. Reply in the user\'s language.', temperature: 0.2, maxTokens: 4096, reasoning: true, builtin: true },
+  { id: 'writing', name: '創作', system: 'あなたは熟練の作家です。依頼の文体・視点・長さに合わせ、描写豊かで一貫性のある文章を書いてください。', temperature: 0.9, maxTokens: 4096, reasoning: false, builtin: true },
+  { id: 'rp', name: 'ロールプレイ', system: 'You are a creative role-play partner. Stay in character, write vivid narration and dialogue, never speak for the user, and keep replies to a few paragraphs.', temperature: 0.95, maxTokens: 1024, reasoning: false, builtin: true },
+];
+
+const DB = 'neuromesh-v2';
+let dbp: Promise<IDBDatabase> | null = null;
+
+function db(): Promise<IDBDatabase> {
+  if (dbp) return dbp;
+  dbp = new Promise((resolve, reject) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains('conversations')) d.createObjectStore('conversations', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('presets')) d.createObjectStore('presets', { keyPath: 'id' });
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  return dbp;
+}
+
+async function tx<T>(store: string, mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const t = d.transaction(store, mode);
+    const req = f(t.objectStore(store));
+    t.oncomplete = () => resolve(req ? req.result : undefined);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  });
+}
+
+export const listConversations = async (): Promise<Conversation[]> =>
+  ((await tx<Conversation[]>('conversations', 'readonly', (s) => s.getAll() as IDBRequest<Conversation[]>)) ?? []).sort((a, b) => b.updatedAt - a.updatedAt);
+export const saveConversation = (c: Conversation) => tx('conversations', 'readwrite', (s) => void s.put(c));
+export const deleteConversation = (id: string) => tx('conversations', 'readwrite', (s) => void s.delete(id));
+export const wipeConversations = () => tx('conversations', 'readwrite', (s) => void s.clear());
+
+export async function listPresets(): Promise<Preset[]> {
+  const custom = (await tx<Preset[]>('presets', 'readonly', (s) => s.getAll() as IDBRequest<Preset[]>)) ?? [];
+  return [...BUILTIN_PRESETS.map((b) => custom.find((c) => c.id === b.id) ?? b), ...custom.filter((c) => !BUILTIN_PRESETS.some((b) => b.id === c.id))];
+}
+export const savePreset = (p: Preset) => tx('presets', 'readwrite', (s) => void s.put(p));
+export const deletePreset = (id: string) => tx('presets', 'readwrite', (s) => void s.delete(id));
+
+export const uid = (): string => crypto.randomUUID().replace(/-/g, '').slice(0, 16);

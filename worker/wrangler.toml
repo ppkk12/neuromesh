@@ -1,0 +1,27 @@
+# NeuroMesh v2: web UI (static assets) + DeepSeek pool API (Durable Object) in one Worker.
+# Build the UI and the CLI bundle first (npm run build), then:  npx wrangler deploy -c worker/wrangler.toml
+name = "neuromesh-pool"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+
+# Zero-log: no Workers Logs / tail sampling of this Worker (nothing is logged by the code either)
+[observability]
+enabled = false
+
+[assets]
+directory = "../dist/web"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/ws/*"]
+
+[[durable_objects.bindings]]
+name = "POOL"
+class_name = "PoolDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PoolDO"]
+
+# [vars]  (defaults are in src/pool/constants.ts; TEST_MODE must stay unset in production)
+# FREE_BURST = "5"       # free-lane jobs per account (burst)
+# FREE_PER_MIN = "1"     # free-lane refill per minute

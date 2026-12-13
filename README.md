@@ -1,191 +1,105 @@
-# NeuroMesh
+# NeuroMesh v2 — DeepSeek V4.1 Flash Uncensored 無料分散プール
 
-**ブラウザを開くだけで、手元の端末どうしが 1 つの LLM を層ごとに分け合って動かす。**
+**DeepSeek-V4.1-Flash-1017 Uncensored（748B MoE）一択**の、有志の PC が持ち寄った GPU / RAM で動く無料の推論プールです。
+ログイン不要。チャットはブラウザ（スマホ可）、計算は mainline **llama.cpp** を裏で動かすネイティブ・ワーカー CLI が担当します。
 
-ライブデモ: **https://neuromesh.q7xk.workers.dev** （WebGPU 対応ブラウザ。Chrome / Edge 推奨）
+![チャット](docs/screenshot-chat.png)
 
-| Chat（質問する端末） | Contribute（計算を貸す端末） |
-|---|---|
-| ![Chat 画面](docs/screenshot-chat.png) | ![Contribute 画面](docs/screenshot-contribute.png) |
-
-NeuroMesh は、ブラウザの WebGPU と Node.js を WebRTC でつなぎ、1 つのモデルを層ごとのパイプラインにして推論する分散推論エンジンです。
-演算はすべて本物です。WGSL の WebGPU シェーダと CPU 参照実装で動き、通信も実際の WebRTC / WebSocket を使います。
-単一ノードと分散パイプラインで logits とトークンが一致することは、自動テストで確かめています。
-
-## 特徴
-
-- **インストール不要**
-  - ページを開けば WebGPU で推論が始まります。
-  - 端末どうしは WebRTC DataChannel で P2P に直結します。P2P が張れない回線では、シグナリングサーバー経由の中継（relay）に自動で切り替わります。
-  - 重みは SHA-256 を検証してから OPFS にキャッシュします。2 回目以降の起動はダウンロードなしです。
-  - 初回は複数シャードを並列に取得します。取得できた層から順に GPU へ送り、未転送のまま溜まる量には上限を設けています（8 GB の PC でも溢れません）。
-- **Split-Privacy**
-  - 質問した端末（origin）の外へは出ないもの: トークン化、埋め込み、先頭層、末尾 round(L/7) 層（28 層モデルで 4 層）、LM Head、サンプリング。
-  - 他の端末に届くのは中間層の重みと中間活性値だけです。
-  - プロンプト文字列・トークン ID・logits・生成テキストを運ぶメッセージ型は、プロトコルに存在しません。
-  - どこまで推測されうるかは実測して公開しています（下記「プライバシー」）。
-- **自己修復**
-  - 計算中の端末が消えると、残りの端末で層を割り当て直し、確定済みのトークンを再計算して続行します。
-  - 実測では 1.25 秒で復旧し、出力は障害なしの場合と完全に一致しました。
-  - 一時的に切れた端末は、GPU 上の重みを 2 分間保持します。再接続すれば再ダウンロードなしで復帰します。
-- **公開プールと互助**
-  - **公開プール**: モデルごとに誰でも入れる固定ルームがあり、サイドバーからワンクリックで参加できます。
-  - **貢献クレジット**: 「貸し出したメモリ × 時間」と処理量に応じて、ログイン不要の匿名トークンで貯まります。計算はすべてサーバー側です。
-  - **互助モード**: 同じタブで質問と計算提供を兼ねられます。計算を提供してくれた端末の質問を、上限付きで優先します。
-- **CLI と OpenAI 互換 API**
-  - Node.js の CLI で、origin・計算ノード・単体実行ができます（ネイティブ WebGPU = Dawn）。
-  - `--serve` で `POST /v1/chat/completions`（SSE ストリーミング対応）を 127.0.0.1 に立てます。
-- **投機デコード**
-  - n-gram ドラフトを 1 回の FORWARD でまとめて検証し、検証するドラフト数を実測から自動で選びます。
-  - 出力トークンは投機なしと同一です。
-
-## ベンチマーク
-
-### ブラウザ単体（RAM 8 GB のノート PC・Intel Iris Xe、headless Edge）
-
-| モデル | 量子化 | decode |
-|---|---|---:|
-| Qwen3-0.6B | Q4_0 | 46.8 tok/s |
-| Qwen3.5-4B Abliterated | Q4_0 | 8.4〜11.3 tok/s |
-| Nanbeige4.3-3B Abliterated（Looped Transformer） | Q4_0 | 8.08 tok/s |
-
-### 4 ノード分散・Split-Privacy（origin + 計算ノード 3 台、各 NVIDIA L4、ネイティブ WebGPU）
-
-| モデル | decode | 単一ノードとの一致 | ノードあたりメモリ |
-|---|---:|---|---|
-| Qwen3.8-27B Abliterated（Q4_0） | 9.6〜10.4 tok/s | 64/64 トークン一致 | 3.3〜4.7 GB |
-| Qwen4-35B-A3B Abliterated（Q4_0、MoE） | 19.0〜19.3 tok/s | 全トークン一致、logits cos 1.000000 | 4.2〜5.1 GB |
-
-Qwen4-35B-A3B の n-gram 埋め込み表（20.3 GiB）はダウンロードしません。
-origin が必要な行だけ HTTP Range で読みます（6 プロンプトで 65 MiB）。行 ID はトークンを表すので、この表を読むのは origin だけです。
-
-### 適応投機デコード（Qwen3-0.6B、3 ノード、各リンク片道 +10 ms の遅延）
-
-| 文章 | 投機なし | 自動選択 | 出力 |
-|---|---:|---:|---|
-| 日本語の説明（受理率 7%） | 15.2 tok/s | 1.25× | 投機なしと同一 |
-| 書き換え（受理率 94%） | 19.3 tok/s | **1.93×** | 投機なしと同一 |
-
-ノード間の遅延が大きいほど、ホップごとの往復を 1 回の検証にまとめる効果が大きくなります。
-
-## クイックスタート
-
-### 1. ライブデモ
-
-1. https://neuromesh.q7xk.workers.dev を開き、モデルを選んで「開始」を押します。
-2. 2 台目の端末で「Add Device」のリンクまたは QR を開くと、層を分担します。
-3. 公開プールに参加するには、サイドバーの **Public Pools** を開きます。
-
-### 2. ローカル（自分のマシンでハブを立てる）
+## 仕組み
 
 ```
-git clone <this repository> && cd neuromesh
-npm ci
-npm run hub          # vite build + シグナリング + モデル配信（http://127.0.0.1:8787）
+ 利用者（ブラウザ / スマホ / API ブリッジ）            ワーカー PC（llama-server [+ rpc-server の PC 群]）
+            │  WSS                                                  ▲  WSS
+            ▼                                                       │
+     Cloudflare Worker ──▶ Durable Object「deepseek-v41-flash-uncensored」
+                           ・オンラインワーカー登録（VRAM / RAM 申告・コンテキスト・heartbeat・異常切断検知）
+                           ・2 レーンのジョブキュー（クレジット保有者 = 優先 / 完全無料 = 空き枠・レート制限）
+                           ・トークンのストリーミング中継・キャンセル・ワーカー切断時の自動リキュー（続きから再開）
+                           ・クレジット計算（貸出時間 × 提供メモリ + 処理トークン数）・PC↔スマホのリンクコード
 ```
 
-LAN の他の端末から使うには secure context が必要です（`--tls-cert` / `--tls-key`）。
-http の LAN IP では WebGPU / OPFS が使えず、CPU 実行になります。
+- 利用者とワーカーは **互いの IP アドレスを知りません**（すべて Cloudflare 経由の WSS 中継）。NAT 越え・ポート開放不要で、スマホからも繋がります。
+- **ゼロログ**: Durable Object はプロンプト・出力を保存もログ出力もしません（実行中のメモリ上のみ。ストレージにあるのはトークンの SHA-256・残高・5 分のリンクコードだけ）。ワーカー CLI も既定でプロンプト・出力を表示・保存しません。
+  ただし処理はワーカーの PC 上で行われるため、機密情報は送らないでください。
+- v1 の WebGPU ブラウザ推論・WebRTC・マルチモデル選択は廃止しました（v1 は `release/v1.0.0` / タグ `v1.0.0` に残っています）。
 
-### 3. CLI と OpenAI 互換 API
+## 使う（チャット）
 
-```
-npm run convert -- --hf <HF safetensors ディレクトリ> --out models/<id> --dtype q4_0
-npm run node -- local   --model models/<id> --backend webgpu --prompt "日本の首都は？"
-npm run node -- compute --backend webgpu --signal ws://HOST/signal --room ROOM
-npm run node -- origin  --model models/<id> --backend webgpu --signal ws://HOST/signal --room ROOM --remotes 2 --serve
-curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
-  -d '{"model":"<id>","messages":[{"role":"user","content":"こんにちは"}],"stream":true}'
-```
+公開 URL を開くだけです。トップに「オンラインワーカー数 / 待機キュー / 自分のクレジット」を表示します。
 
-- `--spec ngram|off`: 投機デコード。
-- `--mem-mb N`: 計算ノードが重みと KV に使う上限。
-- `--api-port` / `--api-key`: API の待ち受けポートと認証キー。
-- GGUF からの変換は `npm run convert-gguf -- <file.gguf> --out models/<id>` です。
-  対応アーキテクチャ: llama / qwen2 / qwen3 / qwen2moe / qwen3moe / qwen3next、F32 / F16 / Q8_0 / Q4_0。
+- プリセット（汎用・コーディング・創作・ロールプレイ）とシステムプロンプトの保存・切り替え、**SillyTavern の PNG キャラカード**（`chara` / `ccv3`）読み込み
+- **リロール**、**返答の直接編集 → 続きを生成**、temperature / max_tokens / 推論（thinking）切り替え
+- 会話履歴はこの端末の IndexedDB だけに保存。**履歴をすべて消去**はワンクリック
+- クレジットカードの **PC ↔ スマホ同期**: PC でコード発行（QR 付き・5 分・1 回限り）→ スマホのカメラで QR を読むかコード入力。
+  スマホの匿名トークンが PC のアカウントに紐付き、昼に PC ワーカーで稼いだクレジットを夜にスマホからそのまま使えます（PC のトークン自体は端末の外に出ません）。
 
-> API を受け付けるホスト（127.0.0.1）にはプロンプトの平文が渡ります。他の端末へ送られるのは中間活性値だけです。
-> API は 127.0.0.1 だけで待ち受け、ブラウザからのクロスサイト要求は拒否します。
+## GPU を貸す（ワーカー）
 
-### 4. 自分の Cloudflare にデプロイ
+Web UI の「GPU を貸す」に、**自分のクレジットトークンを埋め込んだ OS 別コマンド**（ワンクリックコピー）が出ます。前提は Node.js 22+ と mainline llama.cpp（b12017 以降）。
 
-シグナリングは Worker + Durable Object、Web UI は Workers Static Assets です。無料プランで動きます。
-
-```
-npx wrangler login
-npm run cf:deploy                                  # シグナリング Worker
-VITE_SIGNALING_URL=wss://neuromesh-signaling.<account>.workers.dev/signal npm run build
-npm run web:deploy                                 # Web UI
+```bash
+curl -fsSLo neuromesh-worker.mjs https://<プールの URL>/neuromesh-worker.mjs        # 単一ファイル・依存なし
+node neuromesh-worker.mjs models                                                     # 推奨 GGUF
+node neuromesh-worker.mjs start --server https://<URL> --token <トークン> --model ~/models/DeepSeek-V4.1-Uncensored/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf
+node neuromesh-worker.mjs start --server https://<URL> --token <トークン> --llama-url http://127.0.0.1:8080   # 起動済み llama-server を使う
 ```
 
-モデルの置き場所（Hugging Face / R2）、TURN、公開プールの設定は [deploy/README.md](deploy/README.md) にあります。
+推奨モデル:
 
-## 対応モデル
-
-| 系統 | 例 | 備考 |
+| リポジトリ | サイズ | 備考 |
 |---|---|---|
-| Dense（Llama / Qwen2 / Qwen3） | Qwen3-0.6B | HF safetensors・GGUF |
-| Gated DeltaNet ハイブリッド（qwen3_5） | Qwen3.5-4B、Qwen3.8-27B | 部分 RoPE 対応 |
-| MoE + hyper-connections + n-gram 埋め込み（qwen4_moe） | Qwen4-35B-A3B | 256 エキスパート top-8 |
-| Looped Transformer（nanbeige） | Nanbeige4.3-3B | 22 物理層 × 2 周。重みは物理層ごとに 1 回だけ保持 |
+| `Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF`（既定） | 本体 138.6 GB + Engram 110.6 GB | Engram は shard 6 としてリンクし mmap でオンデマンド参照 |
+| `huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF`（UD-IQ1_S） | 本体 82.4 GB + Engram 110.6 GB | 本体が小さく、複数 PC の RPC 構成向き |
 
-公開済みパッケージ（Hugging Face）:
-- `ppkk12/neuromesh-qwen35-4b-q4_0`
-- `ppkk12/neuromesh-nanbeige43-3b-q4_0`
-- `ppkk12/neuromesh-qwen38-27b-q4_0`
-- `ppkk12/neuromesh-qwen4-35b-a3b-q4_0`
+**複数台の PC で 1 つの DeepSeek を組む**（llama.cpp RPC・信頼できる LAN 内のみ。RPC には認証がありません）:
 
-## プライバシー
+```bash
+node neuromesh-worker.mjs rpc --bin rpc-server --port 50052                      # メモリを貸すだけの PC
+node neuromesh-worker.mjs start ... --model <gguf> --rpc-peers 192.168.1.20:50052,192.168.1.21:50052   # 主 PC
+```
 
-公開重みだけを使った素朴な攻撃の実測です（`tools/privacy-probe.ts`、Qwen3-0.6B）。境界 k は「層 k に入る活性値」を指します。
+主なオプション: `--ctx`（スロットあたりのコンテキスト）· `--slots` · `--ngl` · `--n-cpu-moe`（後段の expert を RAM に置く）· `--vram/--ram`（申告メモリ。既定は自動検出）· `--llama-args "..."` · `--verbose`（llama-server のロードログのみ表示）。
 
-| 境界 | 入力トークンの復元率（埋め込みの最近傍） | 次トークンの復元率（logit lens） |
-|---|---:|---:|
-| k = 0 | 100% | — |
-| k = 1 | 14% | — |
-| k ≥ 5 | 0% | — |
-| k ≤ 18 | — | 7% 以下 |
-| k = 24 | — | 28% |
-| k = 28（最終層） | — | 100% |
+### クレジット（サーバー権威・ログイン不要）
 
-origin が先頭層と末尾 round(L/7) 層を手元に残すのは、このためです。
-学習ベースの逆算攻撃はこの数字より強いので、下記の「制限事項」もあわせて読んでください。
+| | 計算 |
+|---|---|
+| 貸出 | 申告メモリ（VRAM + RAM、上限 1024 GiB）× 分 × 0.01。heartbeat が途切れた区間は最大 45 秒しか払わない。1 アカウントは同時刻を 1 回だけ |
+| 処理 | 他アカウントに生成したトークン: (completion + prompt × 0.25) / 1000。ワーカーの自己申告は DO が実際に中継した量で上限をかける |
+| 消費 | 優先キューのジョブは同じ式で残高から差し引き。残高 1 以上で優先キュー |
+| 減衰 | 半減期 7 日 |
 
-## 制限事項（正直に）
+無料キュー: 1 アカウント 1 件ずつ・毎分 1 件（バースト 3〜5）、同一 IP にも上限。申告メモリはクライアント申告なので複数台で稼ぐことは可能です（影響は優先順位に限られ、誰かを締め出すことはありません）。
 
-- **暗号学的な秘匿ではありません。** 中間活性値は暗号化されていません。テキストやトークン ID は送りませんが、活性値から内容の一部を推測される可能性はあります。信頼できる端末どうしで使ってください。
-- **GPU が異なると丸めが変わります。**
-  - 同じバックエンドで f32 転送なら、単一ノードと分散はビット一致です。
-  - 異なる GPU どうし、CPU と GPU の間では、ビット一致はしません。
-  - その場合は cos ≥ 0.9999・KL ≤ 1e-3・僅差（top1 と top2 の差 < 0.05）以外の top-1 不一致なし、を基準に判定しています（`src/core/agreement.ts`）。
-  - 長い生成では僅差の位置でトークンが分岐することがあります。
-- **貢献クレジットの自己申告分には上限があります。**
-  - 貸出メモリは端末の自己申告で、サーバーは上限で丸めるだけです。処理量も origin 側の報告です。
-  - 複数の端末を持てば水増しできますが、効果は優先度の上限（最大 4 倍、前倒しは最大 750 ms）までです。他の人を締め出すことはできません。
-- **計算結果の正しさは検証していません。** 不正な計算ノードは誤った活性値を返せます。CLI の計算ノードは origin が指定した URL から重みを取得するので、信頼できないルームでは動かさないでください。
-- **大型モデルにはメモリが必要です。** 8 GB の PC 1 台で動くのは 4B 程度までです。27B / 35B は複数の端末か GPU サーバーで分担します。
-- DFlash2 ドラフタ（Nanbeige4.3-3B 用）は実装済みですが、この量子化モデルでは受理率が低く速くならないため、既定では使いません（`tools/bench-dflash.ts`）。
+## API ブリッジ（SillyTavern / Cline / Claude Code）
+
+```bash
+node neuromesh-worker.mjs serve --server https://<URL> --token <トークン> --port 11435
+```
+
+- OpenAI 互換: `http://127.0.0.1:11435/v1`（`/v1/models`, `/v1/chat/completions`・stream・tools）· モデル名 `deepseek-v4.1-flash-uncensored`
+- Anthropic 互換: `ANTHROPIC_BASE_URL=http://127.0.0.1:11435`（`/v1/messages`・stream・tool_use、`/v1/messages/count_tokens`）
+- 既定は 127.0.0.1 のみで待ち受け。`--api-key` で鍵を要求できます。
 
 ## 開発
 
-```
+```bash
 npm ci
-npm run typecheck && npm run typecheck:worker
-npx vite build
-npx vitest run tests/unit tests/integration   # 合成モデル・実 GPU・実通信（GPU が無ければ GPU テストはスキップ）
-npm run test:cf-signaling                      # Cloudflare Worker 版シグナリング（wrangler dev をローカル起動）
-NEUROMESH_REQUIRE_REAL=1 npm test              # Qwen3-0.6B などの実モデルテストを必須にする
-NEUROMESH_REQUIRE_BROWSER=1 npm run test:e2e   # headless Edge / Chrome で WebGPU + WebRTC + OPFS
+npm run build            # 型チェック + Web UI（dist/web）+ ワーカー CLI 単一ファイル（dist/cli, dist/web にもコピー）
+npm test                 # ユニット（プロトコル・クレジット・スケジューラ・リンクコード・キャラカード・CLI・Anthropic 変換）
+npm run test:worker      # Durable Object を local workerd（wrangler dev）で: 優先キュー・クレジット・リンクコード・リキュー・ゼロログ…
+npm run test:e2e         # ワーカー CLI ⇄ workerd ⇄ ブラウザ UI（Edge/Chrome）・OpenAI/Anthropic ブリッジの全通し
+npm run cf:dev           # ローカルで Worker + UI（http://127.0.0.1:8787）
+npm run deploy           # build → wrangler deploy -c worker/wrangler.toml
 ```
 
-ベンチマーク:
-- `tools/bench-spec.ts`: 投機デコード。
-- `tools/profile.ts`: 1 トークンの時間内訳（GPU タイムスタンプ）。
-- `tools/bench-browser.ts`: 実ブラウザ。
+| パス | 中身 |
+|---|---|
+| `src/pool/` | 共有: 定数・ワイヤプロトコル・クレジット・スケジューラ・リンクコード・WSS クライアント |
+| `worker/` | Cloudflare Worker + Durable Object `PoolDO`（静的アセットも同じ Worker から配信） |
+| `cli/` | ワーカー CLI（start / serve / rpc / models） |
+| `src/web/` | Web UI |
+| `tests/` | unit / worker（workerd）/ e2e と llama-server 互換モック |
+| `tools/modal/` | Modal での実モデル検証スクリプト |
 
-GitHub Actions（`.github/workflows/ci.yml`）は push と pull request ごとに、Ubuntu の上で上の型検査・ビルド・テストを実行します。
-WebGPU テストには Mesa lavapipe を使います。
-
-## ライセンス
-
-MIT（[LICENSE](LICENSE)）。各モデルの重みは、それぞれの配布元のライセンスに従います。
+ライセンス: MIT

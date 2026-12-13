@@ -4,7 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
-    "types": ["node", "@webgpu/types"],
+    "types": ["node"],
     "strict": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
@@ -12,9 +12,7 @@
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "verbatimModuleSyntax": false,
-    "allowImportingTsExtensions": false,
     "noEmit": true
   },
-  "include": ["src", "tests", "tools", "vite.config.ts", "vitest.config.ts"]
+  "include": ["src", "cli", "tests", "vite.config.ts", "vitest.config.ts"]
 }

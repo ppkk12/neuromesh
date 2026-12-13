@@ -13,39 +13,24 @@ concurrency:
 
 jobs:
   test:
-    name: typecheck · build · tests
+    name: typecheck · build · unit · Durable Object (workerd) · E2E
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     env:
-      # GPU tests run on Mesa lavapipe (software Vulkan) through Dawn: they must not silently skip
-      NEUROMESH_REQUIRE_GPU: '1'
       WRANGLER_SEND_METRICS: 'false'
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
-
-      - name: Software Vulkan for WebGPU (Mesa lavapipe)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-
       - run: npm ci
-
-      - name: Type check
-        run: npm run typecheck
-
-      - name: Type check (Cloudflare signaling Worker)
-        run: npm run typecheck:worker
-
-      - name: Web build
-        run: npx vite build
-
-      - name: Unit + integration tests (synthetic models, real WebGPU kernels, real sockets)
-        run: npx vitest run tests/unit tests/integration
-
-      - name: Cloudflare signaling Worker tests (local workerd via wrangler dev)
-        run: npm run test:cf-signaling
+      - run: npm run typecheck
+      - run: npm run typecheck:worker
+      - name: Build (web UI + worker CLI bundle)
+        run: npx vite build && node cli/build.mjs
+      - run: npm test
+      - name: Durable Object tests (local workerd)
+        run: npm run test:worker
+      - name: E2E (worker CLI + workerd + browser UI + OpenAI/Anthropic bridge)
+        run: npm run test:e2e

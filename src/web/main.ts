@@ -1,1125 +1,860 @@
 /**
- * NeuroMesh browser app (one page, two modes over the same room).
- *
- *  - Chat: this tab is an origin (Node 0, "Host"). It loads its own part of the model (embedding,
- *    first layers, last layers, LM head) from the hub into an OPFS cache, plans the middle layers over
- *    every device in the room and chats. Prompt and answer text never leave this tab: only
- *    activations of the middle layers travel.
- *  - Contribute: this tab is a compute node of the room. It loads only the layers it is assigned
- *    (OPFS-cached, SHA-256 verified) and runs them on its GPU (CPU fallback without WebGPU).
- *  Both can run at once (mutual aid): a contributing tab can also ask questions; its own compute node
- *  is then left out of its own plan, and compute nodes serve competing origins by a fair queue.
- *
- * `?join=<room>` opens Contribute for that room (one tap to join), `?room=<room>` opens Chat.
- * Every number on screen is measured from the running engine (no placeholders).
+ * NeuroMesh v2 web UI: chat with the DeepSeek pool (WSS via the Durable Object), local history (IndexedDB),
+ * presets / character cards, credit card with PC <-> phone link codes, and the Contribute page.
+ * Conversations stay in this browser; the pool only relays them while a job runs.
  */
-import { tokenizerFromJson, type Tokenizer } from '../tokenizer/index.js';
-import { chatTemplateFor, encodeChat, type ChatMessage } from '../tokenizer/chat.js';
-import { httpSource, readManifest, sha256Backend, type ModelManifest } from '../model/package.js';
-import { cachedPackageSource, openShardCache, type ShardCache } from '../model/opfs-cache.js';
-import { SignalingClient, type PeerInfo } from '../net/signaling-client.js';
-import { MeshConnector } from '../net/mesh.js';
-import { Origin, type OriginEvent } from '../node/origin.js';
-import { ComputeNode, type ComputeEvent, type OpenedSource, type TransportPref } from '../node/compute-node.js';
-import type { ComputeBackend } from '../engine/backend.js';
-import type { ActCodec } from '../protocol/activation.js';
-import type { PlanStage } from '../net/planner.js';
-import { stageStateBytes } from '../core/executor.js';
-import { NgramDrafter } from '../engine/draft.js';
-import { ContributionLedger } from '../node/ledger.js';
-import { renderQr } from './ui/qr.js';
-import { ChatView } from './ui/chat-view.js';
-import { MeshInspector } from './ui/inspector.js';
-import { kindOf, renderDevices } from './ui/devices.js';
-import { isRoomId, renderRooms, touchRoom } from './ui/rooms.js';
-import { ContributeCard, type ContributeState } from './ui/contribute.js';
-import { el, formatBytes, formatLayerRanges, formatNum } from './ui/format.js';
-import type { DeviceView, MeshSummary } from './ui/types.js';
-import { isTrustedManifest, modelPresets, parseCustomUrl, presetForUrl, type ModelPreset } from './presets.js';
-import { ICE_STORAGE_KEY, resolveIce, turnCredentialsUrl } from './ice.js';
-import { CREDIT_RULES, LEND_STEPS_GIB, PUBLIC_POOLS, defaultLendGiB, deviceCreditToken, poolOf, ratePerMinute } from '../net/credits.js';
-import type { CreditInfo } from '../net/signaling-client.js';
-import { LendSlider, parsePools, poolsUrlOf, renderCredit, renderPools } from './ui/pools.js';
+import { MODEL_LABEL } from '../pool/constants.js';
+import { PoolClient, PoolError, poolWsUrl } from '../pool/client.js';
+import { formatLinkCode, linkCodeFromHash, normalizeLinkCode } from '../pool/linkcode.js';
+import { type ChatMessage, type CreditInfo, CREDIT_TOKEN_RE, newCreditToken } from '../pool/protocol.js';
+import { cardSystemPrompt, macros, parseCharCard } from './charcard.js';
+import { type Os, commandsFor, detectOs } from './commands.js';
+import { renderMarkdown } from './markdown.js';
+import { renderQr } from './qr.js';
+import {
+  type Conversation,
+  type Msg,
+  type Preset,
+  deleteConversation,
+  deletePreset,
+  listConversations,
+  listPresets,
+  saveConversation,
+  savePreset,
+  uid,
+  wipeConversations,
+} from './store.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const params = new URLSearchParams(location.search);
-const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
-/** a peer-controlled meta field, as a short string (anything else -> fallback; never coerced) */
-const metaStr = (meta: unknown, key: 'name' | 'gpu', fallback: string): string => {
-  const v = meta && typeof meta === 'object' ? (meta as Record<string, unknown>)[key] : undefined;
-  return typeof v === 'string' && v.length > 0 ? v.slice(0, 64) : fallback;
-};
-let lastStatus = '';
-let contributeRefresh: (() => void) | null = null;
-/** one-line status under the composer (and in the Contribute card) */
-const status = (s: string) => {
-  lastStatus = s;
-  const e = document.getElementById('status');
-  if (e) e.textContent = s;
-  contributeRefresh?.();
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
 };
 
-/**
- * Signaling endpoint. Default: `/signal` of the host that served this page. A build can point it at a Cloudflare
- * Worker with VITE_SIGNALING_URL (operator decision, fixed at build time). `?signal=` may only pick another path /
- * port on the page's host or on the configured signaling host: a link must not move a room (and its relayed
- * activations) to someone else's server.
- */
-const OWN_SIGNAL = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/signal`;
-const HOME_SIGNAL = (() => {
-  const b = import.meta.env.VITE_SIGNALING_URL?.trim();
-  if (!b) return OWN_SIGNAL;
+// ---- identity (anonymous credit token, inherited from v1: same localStorage key) -----------------------------
+const TOKEN_KEY = 'nm.credit-token';
+function deviceToken(): string {
+  let t: string | null = null;
   try {
-    const u = new URL(b);
-    if (u.protocol === 'ws:' || u.protocol === 'wss:') return u.href;
+    t = localStorage.getItem(TOKEN_KEY);
   } catch {
-    /* fall through */
+    /* private mode */
   }
-  console.warn('VITE_SIGNALING_URL ignored: not a ws(s) URL');
-  return OWN_SIGNAL;
-})();
-function signalUrl(): string {
-  const p = params.get('signal');
-  if (!p) return HOME_SIGNAL;
+  if (t && CREDIT_TOKEN_RE.test(t)) return t;
+  t = newCreditToken();
   try {
-    const u = new URL(p);
-    if ((u.protocol === 'ws:' || u.protocol === 'wss:') && (u.hostname === location.hostname || u.hostname === new URL(HOME_SIGNAL).hostname)) return u.href;
+    localStorage.setItem(TOKEN_KEY, t);
   } catch {
-    /* ignored below */
+    /* a fresh token per load */
   }
-  console.warn('?signal= ignored: not on this hub');
-  return HOME_SIGNAL;
+  return t;
+}
+const token = deviceToken();
+const api = (path: string, init: RequestInit = {}) =>
+  fetch(path, { ...init, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers ?? {}) } });
+
+interface PoolStats {
+  workers: number;
+  connecting: number;
+  slots: number;
+  busy: number;
+  memGiB: number;
+  maxCtx: number;
+  queue: { priority: number; free: number };
+  running: number;
 }
 
-function randomRoom(): string {
-  const b = new Uint8Array(16);
-  crypto.getRandomValues(b);
-  return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const state = {
+  convs: [] as Conversation[],
+  current: null as Conversation | null,
+  presets: [] as Preset[],
+  presetId: localStorage.getItem('nm.preset') ?? 'general',
+  gen: null as null | { cancel(): void; convId: string },
+  credit: null as CreditInfo | null,
+  stats: null as PoolStats | null,
+  os: detectOs(navigator.userAgent) as Os,
+};
+
+const pool = new PoolClient({
+  url: poolWsUrl(location.origin, 'client'),
+  token,
+  client: 'web',
+  onCredit: (c) => {
+    state.credit = c;
+    renderCredit();
+  },
+});
+
+// ---- credit card -----------------------------------------------------------------------------------------------
+function renderCredit(): void {
+  const c = state.credit;
+  const card = $('credit-card');
+  card.replaceChildren();
+  const top = el('div', 'cr-top');
+  top.append(el('span', 'cr-bal', c ? c.balance.toFixed(2) : '–'), el('span', `cr-tier${c?.priority ? ' is-priority' : ''}`, c ? (c.priority ? '優先キュー' : '無料キュー') : '…'));
+  const sub = el('div', 'cr-sub', c ? `クレジット（${c.tierName}）· GPU を貸すと貯まり、質問が優先されます` : '接続中…');
+  const sync = el('button', 'btn btn-secondary btn-block', 'PC ↔ スマホ同期（QR / コード）');
+  sync.type = 'button';
+  sync.onclick = () => openSync();
+  card.append(top, sub, sync);
+  $('st-credit').textContent = c ? c.balance.toFixed(1) : '–';
 }
 
-interface Env {
-  secure: boolean;
-  webgpu: boolean;
-  gpuName: string | null;
-  opfs: boolean;
-  sha: 'webcrypto' | 'js';
-}
-
-async function probeEnv(): Promise<Env> {
-  let gpuName: string | null = null;
-  let webgpu = false;
+async function refreshCredit(): Promise<void> {
   try {
-    const nav = navigator as Navigator & { gpu?: GPU };
-    if (nav.gpu) {
-      const a = await nav.gpu.requestAdapter();
-      if (a) {
-        webgpu = true;
-        const i = a.info;
-        gpuName = [i?.vendor, i?.architecture, i?.description].filter((x) => x).join(' ') || 'WebGPU adapter';
-      }
+    const r = await api('/api/credit');
+    if (r.ok) {
+      state.credit = (await r.json()) as CreditInfo;
+      renderCredit();
     }
   } catch {
-    webgpu = false;
+    /* offline */
   }
-  const opfs = typeof navigator.storage?.getDirectory === 'function' && window.isSecureContext;
-  return { secure: window.isSecureContext, webgpu, gpuName, opfs, sha: sha256Backend() };
 }
 
-function envWarnings(env: Env): string[] {
-  const w: string[] = [];
-  if (!env.secure) w.push('このページは secure context ではありません（http://<LAN IP> など）。WebGPU・OPFS・WebCrypto が無効のため、CPU 計算・キャッシュなし・JS 版 SHA-256 で動作します。https で開くと高速になります。');
-  if (!env.webgpu) w.push('WebGPU が使えません。CPU（JavaScript）で計算するため非常に遅くなります。');
-  if (env.secure && !env.opfs) w.push('OPFS が使えないため、重みは毎回ダウンロードされます。');
-  if (env.sha === 'js') w.push('crypto.subtle が無いため、SHA-256 検証は JS 実装で行います（検証は省略しません）。');
-  return w;
-}
-
-/** HTTP package source with the OPFS shard cache in front (verified either way). */
-async function openCached(manifestUrl: string, cache: ShardCache | null, onEvent?: (kind: string, id: string, bytes: number) => void): Promise<OpenedSource & { manifest: ModelManifest; stats: { hits: number; misses: number; bytesFromCache: number; bytesFromNetwork: number } }> {
-  const inner = httpSource(new URL(manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1), location.href));
-  const manifest = await readManifest(inner);
-  const src = cachedPackageSource(inner, manifest, cache, { onEvent: (e) => onEvent?.(e.kind, e.shardId, e.bytes) });
-  return { source: src, verified: true, cachedShards: () => src.stats.hits, manifest, stats: src.stats };
-}
-
-/** model name and quantization (dtype of the first layer matrix) of a manifest */
-function modelLabel(m: ModelManifest): { name: string; quant: string } {
-  const layer = m.shards.find((s) => s.kind === 'layer');
-  const t = layer?.tensors.find((x) => x.shape.length === 2);
-  return { name: m.modelId, quant: (t?.dtype ?? '—').toUpperCase() };
-}
-
-/** context length of every stage's KV cache (f16) */
-const MAX_SEQ = 2048;
-const transportPref = (params.get('transport') ?? 'auto') as TransportPref;
-/**
- * ICE servers: Google STUN + optional TURN (build env, settings field, Worker-minted credentials).
- * ?ice=none: host candidates only (same LAN / same machine, no STUN request leaves the network).
- */
-const iceStored = (() => {
+// ---- pool stats --------------------------------------------------------------------------------------------------
+async function refreshStats(): Promise<void> {
   try {
-    return localStorage.getItem(ICE_STORAGE_KEY) ?? '';
+    const r = await fetch('/api/pool', { cache: 'no-store' });
+    state.stats = r.ok ? ((await r.json()) as PoolStats) : null;
   } catch {
-    return '';
+    state.stats = null;
   }
-})();
-const minted: unknown = await (async () => {
-  if (params.get('ice') === 'none') return undefined;
-  const url = turnCredentialsUrl(import.meta.env);
-  if (!url) return undefined;
+  renderStats();
+}
+
+function renderStats(): void {
+  const s = state.stats;
+  const pill = $('pool-pill');
+  pill.classList.toggle('is-live', !!s && s.workers > 0);
+  pill.classList.toggle('is-warn', !!s && s.workers === 0);
+  pill.classList.toggle('is-error', !s);
+  $('pill-text').textContent = s ? `ワーカー ${s.workers} · 待機 ${s.queue.priority + s.queue.free}` : 'オフライン';
+  $('st-workers').textContent = s ? String(s.workers) : '–';
+  $('st-queue').textContent = s ? String(s.queue.priority + s.queue.free) : '–';
+  $('no-workers').hidden = !s || s.workers > 0;
+  if (!$('contribute-mode').hidden) renderContributeStats();
+}
+
+// ---- conversations -------------------------------------------------------------------------------------------------
+const presetOf = (id: string): Preset => state.presets.find((p) => p.id === id) ?? state.presets[0]!;
+
+function newConversation(): Conversation {
+  const p = presetOf(state.presetId);
+  const c: Conversation = { id: uid(), title: '新しい会話', presetId: p.id, messages: [], updatedAt: Date.now() };
+  if (p.greeting) c.messages.push({ id: uid(), role: 'assistant', content: p.greeting });
+  return c;
+}
+
+async function persist(c: Conversation): Promise<void> {
+  c.updatedAt = Date.now();
+  if (c.title === '新しい会話') {
+    const first = c.messages.find((m) => m.role === 'user');
+    if (first) c.title = first.content.replace(/\s+/g, ' ').slice(0, 40);
+  }
+  if (!c.messages.some((m) => m.role === 'user')) return; // nothing worth keeping yet
+  await saveConversation(c);
+  if (!state.convs.some((x) => x.id === c.id)) state.convs.unshift(c);
+  state.convs.sort((a, b) => b.updatedAt - a.updatedAt);
+  renderConvList();
+}
+
+function renderConvList(): void {
+  const ul = $('conv-list');
+  ul.replaceChildren();
+  if (!state.convs.length) ul.append(el('li', 'empty-note', 'まだ会話はありません'));
+  for (const c of state.convs) {
+    const li = el('li', 'conv-item');
+    if (state.current?.id === c.id) li.setAttribute('aria-current', 'true');
+    const open = el('button', 'conv-open', c.title);
+    open.type = 'button';
+    open.onclick = () => {
+      select(c);
+      closeSidebar();
+    };
+    const del = el('button', 'icon-btn conv-del', '×');
+    del.type = 'button';
+    del.setAttribute('aria-label', `「${c.title}」を削除`);
+    del.onclick = async () => {
+      await deleteConversation(c.id);
+      state.convs = state.convs.filter((x) => x.id !== c.id);
+      if (state.current?.id === c.id) select(newConversation());
+      renderConvList();
+    };
+    li.append(open, del);
+    ul.append(li);
+  }
+}
+
+function select(c: Conversation): void {
+  state.current = c;
+  state.presetId = c.presetId;
+  renderPresetChip();
+  renderChat();
+  renderConvList();
+  showMode('chat');
+}
+
+// ---- chat rendering ---------------------------------------------------------------------------------------------------
+const nodes = new Map<string, { root: HTMLElement; body: HTMLElement; reasoning: HTMLElement; meta: HTMLElement }>();
+
+function renderChat(): void {
+  const c = state.current!;
+  const view = $('chat');
+  view.replaceChildren();
+  nodes.clear();
+  $('hero').hidden = c.messages.some((m) => m.role === 'user');
+  c.messages.forEach((m, i) => view.append(messageNode(c, m, i)));
+}
+
+function messageNode(c: Conversation, m: Msg, i: number): HTMLElement {
+  const root = el('div', `msg ${m.role === 'user' ? 'msg-user' : 'msg-ai'}`);
+  root.dataset.id = m.id;
+  const reasoning = el('details', 'reasoning');
+  reasoning.append(el('summary', '', '思考'), el('div'));
+  reasoning.hidden = !m.reasoning;
+  if (m.reasoning) (reasoning.lastChild as HTMLElement).textContent = m.reasoning;
+  const body = el('div', 'msg-body');
+  if (m.role === 'assistant') renderMarkdown(body, m.content);
+  else body.textContent = m.content;
+  const meta = el('span', 'msg-meta');
+  const actions = el('div', 'msg-actions');
+  const act = (label: string, f: () => void) => {
+    const b = el('button', 'act', label);
+    b.type = 'button';
+    b.onclick = f;
+    actions.append(b);
+  };
+  const busy = () => state.gen !== null;
+  act('コピー', () => void navigator.clipboard?.writeText(m.content));
+  act('編集', () => !busy() && editMessage(c, m, root, body));
+  if (m.role === 'assistant') {
+    act('リロール', () => !busy() && void reroll(c, i));
+    act('続きを生成', () => !busy() && void generate(c, m, true));
+  }
+  actions.append(meta);
+  root.append(reasoning, body, actions);
+  nodes.set(m.id, { root, body, reasoning, meta });
+  return root;
+}
+
+function editMessage(c: Conversation, m: Msg, root: HTMLElement, body: HTMLElement): void {
+  const box = el('textarea', 'edit-box');
+  box.value = m.content;
+  const row = el('div', 'row gap');
+  const save = el('button', 'btn btn-primary', m.role === 'user' ? '保存して再生成' : '保存');
+  const saveCont = el('button', 'btn btn-secondary', '保存して続きを生成');
+  const cancel = el('button', 'btn btn-ghost', 'キャンセル');
+  for (const b of [save, saveCont, cancel]) b.type = 'button';
+  row.append(save, ...(m.role === 'assistant' ? [saveCont] : []), cancel);
+  body.replaceWith(box);
+  root.querySelector('.msg-actions')!.replaceWith(row);
+  box.focus();
+  cancel.onclick = () => renderChat();
+  save.onclick = async () => {
+    m.content = box.value;
+    m.partial = false;
+    if (m.role === 'user') {
+      const i = c.messages.indexOf(m);
+      c.messages.splice(i + 1);
+      const a: Msg = { id: uid(), role: 'assistant', content: '' };
+      c.messages.push(a);
+      renderChat();
+      await generate(c, a, false);
+    } else {
+      await persist(c);
+      renderChat();
+    }
+  };
+  saveCont.onclick = async () => {
+    m.content = box.value;
+    renderChat();
+    await generate(c, m, true);
+  };
+}
+
+async function reroll(c: Conversation, i: number): Promise<void> {
+  const m = c.messages[i]!;
+  c.messages.splice(i + 1);
+  m.content = '';
+  m.reasoning = '';
+  m.partial = false;
+  renderChat();
+  await generate(c, m, false);
+}
+
+let raf = 0;
+function paint(m: Msg): void {
+  if (raf) return;
+  raf = requestAnimationFrame(() => {
+    raf = 0;
+    const n = nodes.get(m.id);
+    if (!n) return;
+    renderMarkdown(n.body, m.content);
+    n.reasoning.hidden = !m.reasoning;
+    (n.reasoning.lastChild as HTMLElement).textContent = m.reasoning ?? '';
+    const sc = $('chat-scroll');
+    if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
+  });
+}
+
+function setStatus(s: string): void {
+  $('status').textContent = s;
+}
+
+function setGenerating(on: boolean): void {
+  $('send').hidden = on;
+  $('stop').hidden = !on;
+}
+
+/**
+ * Generate into `target` (an assistant message of `c`). cont: continue its current text (edit & continue / continue).
+ * The request is the preset's system prompt + every message before `target` (+ target itself when continuing).
+ */
+async function generate(c: Conversation, target: Msg, cont: boolean): Promise<void> {
+  if (state.gen) return;
+  const p = presetOf(c.presetId);
+  const i = c.messages.indexOf(target);
+  const history = c.messages.slice(0, i).filter((m) => m.content.trim() !== '');
+  const msgs: ChatMessage[] = [];
+  if (p.system.trim()) msgs.push({ role: 'system', content: macros(p.system, p.name, 'User') });
+  for (const m of history) msgs.push({ role: m.role, content: m.content });
+  if (cont) msgs.push({ role: 'assistant', content: target.content });
+  const base = cont ? target.content : '';
+  if (!cont) {
+    target.content = '';
+    target.reasoning = '';
+  }
+  target.partial = false;
+  const n = nodes.get(target.id);
+  n?.root.classList.add('is-streaming');
+  n?.root.querySelector('.msg-error')?.remove();
+  setGenerating(true);
+  setStatus('送信中…');
+  const job = pool.chat(msgs, { temperature: p.temperature, max_tokens: p.maxTokens, reasoning: p.reasoning }, {
+    onQueued(lane, pos, workers) {
+      setStatus(`${lane === 'priority' ? '優先' : '無料'}キュー ${pos} 番目${workers === 0 ? ' · ワーカー 0 台（参加を待っています）' : ''}`);
+    },
+    onStart: () => setStatus('生成中…'),
+    onDelta(cc, rr) {
+      target.content += cc;
+      if (rr) target.reasoning = (target.reasoning ?? '') + rr;
+      paint(target);
+    },
+    onRequeued(reset) {
+      if (reset) {
+        target.content = base;
+        target.reasoning = '';
+        paint(target);
+      }
+      setStatus('ワーカーが切断されました — 別のワーカーで続きから再開します');
+    },
+  }, { continue: cont });
+  state.gen = { cancel: job.cancel, convId: c.id };
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(3000), cache: 'no-store' });
-    return r.ok ? await r.json() : undefined; // 404 = TURN not configured on that Worker: fine
+    const r = await job.done;
+    if (r.finish === 'cancelled') target.partial = true;
+    const meta = `${r.usage.completion_tokens} tok${r.charged ? ` · −${r.charged.toFixed(2)} cr` : ''}${r.finish === 'length' ? ' · 上限で停止' : r.finish === 'cancelled' ? ' · 停止' : ''}`;
+    setStatus('');
+    state.gen = null;
+    await persist(c);
+    if (state.current === c) {
+      renderChat();
+      nodes.get(target.id)!.meta.textContent = meta;
+    }
+  } catch (e) {
+    state.gen = null;
+    target.partial = true;
+    const msg = e instanceof PoolError ? errorText(e) : 'エラーが発生しました';
+    setStatus('');
+    await persist(c);
+    if (state.current === c) {
+      renderChat();
+      nodes.get(target.id)?.root.append(el('div', 'msg-error', msg));
+    }
+  } finally {
+    setGenerating(false);
+    void refreshStats();
+  }
+}
+
+function errorText(e: PoolError): string {
+  switch (e.code) {
+    case 'rate_limited': return '無料キューのレート制限です。少し待つか、GPU を貸してクレジットを貯めると優先キューを使えます。';
+    case 'too_many_jobs': return '同時に実行できる生成数の上限です。前の生成が終わるのを待ってください。';
+    case 'queue_full': return 'キューが満杯です。しばらくしてから再試行してください。';
+    case 'queue_timeout': return '待機時間内にワーカーが空きませんでした。再試行してください。';
+    case 'too_long': return `会話が長すぎます（${e.message}）。新しい会話にするか古いメッセージを消してください。`;
+    case 'worker_lost': return 'ワーカーが続けて切断されました。リロールで再試行できます。';
+    case 'disconnected': case 'connect_failed': case 'connect_timeout': return 'プールに接続できませんでした。通信を確認して再試行してください。';
+    default: return `${e.code}: ${e.message}`;
+  }
+}
+
+async function send(text: string): Promise<void> {
+  const c = state.current!;
+  c.messages.push({ id: uid(), role: 'user', content: text });
+  const a: Msg = { id: uid(), role: 'assistant', content: '' };
+  c.messages.push(a);
+  renderChat();
+  $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
+  await generate(c, a, false);
+}
+
+// ---- presets / settings ---------------------------------------------------------------------------------------------
+function renderPresetChip(): void {
+  const p = presetOf(state.presetId);
+  const chip = $('preset-chip');
+  chip.replaceChildren();
+  if (p.avatar) {
+    const img = el('img');
+    img.src = p.avatar;
+    img.alt = '';
+    chip.append(img);
+  }
+  const b = el('button', 'link-btn', `${p.name}${p.reasoning ? ' · 推論 ON' : ''} · temp ${p.temperature}`);
+  b.type = 'button';
+  b.onclick = () => openSettings();
+  chip.append(b);
+}
+
+function fillSettings(): void {
+  const sel = $<HTMLSelectElement>('preset-select');
+  sel.replaceChildren(...state.presets.map((p) => {
+    const o = el('option', '', p.name);
+    o.value = p.id;
+    return o;
+  }));
+  sel.value = state.presetId;
+  const p = presetOf(state.presetId);
+  $<HTMLInputElement>('preset-name').value = p.name;
+  $<HTMLTextAreaElement>('preset-system').value = p.system;
+  $<HTMLInputElement>('preset-temp').value = String(p.temperature);
+  $('temp-v').textContent = String(p.temperature);
+  $<HTMLInputElement>('preset-max').value = String(p.maxTokens);
+  $<HTMLInputElement>('preset-reasoning').checked = p.reasoning;
+  $<HTMLButtonElement>('preset-delete').disabled = !!p.builtin;
+}
+
+function openSettings(): void {
+  fillSettings();
+  $('settings-msg').textContent = '';
+  $<HTMLDialogElement>('settings').showModal();
+}
+
+function usePreset(id: string): void {
+  state.presetId = id;
+  localStorage.setItem('nm.preset', id);
+  if (state.current) {
+    state.current.presetId = id;
+    // an empty conversation takes the new preset's greeting
+    if (!state.current.messages.some((m) => m.role === 'user')) {
+      const g = presetOf(id).greeting;
+      state.current.messages = g ? [{ id: uid(), role: 'assistant', content: g }] : [];
+      renderChat();
+    }
+  }
+  renderPresetChip();
+}
+
+function readSettings(p: Preset): Preset {
+  return {
+    ...p,
+    name: $<HTMLInputElement>('preset-name').value.trim() || p.name,
+    system: $<HTMLTextAreaElement>('preset-system').value,
+    temperature: Number($<HTMLInputElement>('preset-temp').value),
+    maxTokens: Math.max(16, Math.min(8192, Number($<HTMLInputElement>('preset-max').value) || 1024)),
+    reasoning: $<HTMLInputElement>('preset-reasoning').checked,
+  };
+}
+
+async function reloadPresets(): Promise<void> {
+  state.presets = await listPresets();
+  if (!state.presets.some((p) => p.id === state.presetId)) state.presetId = 'general';
+}
+
+/** a small square avatar (data URL) from an image file */
+async function avatarOf(file: File): Promise<string | undefined> {
+  try {
+    const bmp = await createImageBitmap(file);
+    const s = 96;
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = s;
+    const k = Math.max(s / bmp.width, s / bmp.height);
+    cv.getContext('2d')!.drawImage(bmp, (s - bmp.width * k) / 2, (s - bmp.height * k) / 2, bmp.width * k, bmp.height * k);
+    return cv.toDataURL('image/webp', 0.85);
   } catch {
     return undefined;
   }
-})();
-const iceResolved = resolveIce({ iceParam: params.get('ice'), env: import.meta.env, userJson: iceStored, minted });
-const iceServers: RTCIceServer[] = iceResolved.servers;
-const isPhone = /Mobi|Android|iPhone/i.test(navigator.userAgent);
-
-// ------------------------------------------------------------------------------------------- shell
-
-const joinParam = params.get('join');
-const room = isRoomId(joinParam) ? joinParam : isRoomId(params.get('room')) ? params.get('room')! : randomRoom();
-/** a public pool room (one per preset model, anyone may join) instead of a private invite room */
-const pool = poolOf(room);
-const roomEntry = pool ? { id: room, name: `${pool.label} 公開プール`, at: Date.now() } : touchRoom(room);
-if (!joinParam && params.get('room') !== room) {
-  const u = new URL(location.href);
-  u.searchParams.set('room', room);
-  history.replaceState(null, '', u);
 }
 
-function gotoRoom(id: string, m: 'chat' | 'contribute'): void {
-  const u = new URL(location.pathname, location.href);
-  for (const k of ['signal', 'transport', 'ice', 'model', 'greedy', 'dev']) if (params.has(k)) u.searchParams.set(k, params.get(k) ?? '');
-  u.searchParams.set(m === 'chat' ? 'room' : 'join', id);
-  location.href = u.href;
+function wireSettings(): void {
+  $<HTMLSelectElement>('preset-select').onchange = (e) => {
+    usePreset((e.target as HTMLSelectElement).value);
+    fillSettings();
+  };
+  $<HTMLInputElement>('preset-temp').oninput = (e) => ($('temp-v').textContent = (e.target as HTMLInputElement).value);
+  $('preset-save').onclick = async () => {
+    const p = readSettings(presetOf(state.presetId));
+    await savePreset(p);
+    await reloadPresets();
+    usePreset(p.id);
+    fillSettings();
+    $('settings-msg').textContent = '保存しました（この端末の IndexedDB）';
+  };
+  $('preset-new').onclick = async () => {
+    const p = { ...readSettings(presetOf(state.presetId)), id: uid(), builtin: false };
+    p.name = `${p.name}（コピー）`;
+    await savePreset(p);
+    await reloadPresets();
+    usePreset(p.id);
+    fillSettings();
+  };
+  $('preset-delete').onclick = async () => {
+    const p = presetOf(state.presetId);
+    if (p.builtin) return;
+    await deletePreset(p.id);
+    await reloadPresets();
+    usePreset('general');
+    fillSettings();
+  };
+  $<HTMLInputElement>('card-file').onchange = async (e) => {
+    const input = e.target as HTMLInputElement;
+    const f = input.files?.[0];
+    input.value = '';
+    if (!f) return;
+    try {
+      const card = parseCharCard(new Uint8Array(await f.arrayBuffer()));
+      const avatar = f.type === 'image/png' || f.name.toLowerCase().endsWith('.png') ? await avatarOf(f) : undefined;
+      const p: Preset = {
+        id: uid(), name: card.name, system: cardSystemPrompt(card), temperature: 0.9, maxTokens: 1024, reasoning: false,
+        ...(card.firstMes ? { greeting: macros(card.firstMes, card.name, 'User') } : {}), ...(avatar ? { avatar } : {}),
+      };
+      await savePreset(p);
+      await reloadPresets();
+      usePreset(p.id);
+      fillSettings();
+      $('settings-msg').textContent = `キャラクター「${card.name}」を読み込みました`;
+    } catch (err) {
+      $('settings-msg').textContent = `読み込めませんでした: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  };
 }
 
-let mode: 'chat' | 'contribute' = joinParam ? 'contribute' : 'chat';
-const modeListeners: ((m: 'chat' | 'contribute') => void)[] = [];
-function setMode(m: 'chat' | 'contribute'): void {
-  mode = m;
+// ---- PC <-> phone sync ---------------------------------------------------------------------------------------------------
+let syncTimer = 0;
+function openSync(tab: 'issue' | 'enter' = 'issue'): void {
+  syncTab(tab);
+  $('sync-msg').textContent = '';
+  $<HTMLDialogElement>('sync').showModal();
+}
+
+function syncTab(tab: 'issue' | 'enter'): void {
+  $('sync-tab-issue').setAttribute('aria-selected', String(tab === 'issue'));
+  $('sync-tab-enter').setAttribute('aria-selected', String(tab === 'enter'));
+  $('sync-issue').hidden = tab !== 'issue';
+  $('sync-enter').hidden = tab !== 'enter';
+}
+
+async function makeLink(): Promise<void> {
+  const r = await api('/api/link', { method: 'POST', body: '{}' });
+  const j = (await r.json()) as { code?: string; expiresAt?: number; error?: { message: string } };
+  if (!r.ok || !j.code) {
+    $('sync-msg').textContent = j.error?.message ?? 'コードを発行できませんでした';
+    return;
+  }
+  const url = `${location.origin}/#link=${j.code}`;
+  await renderQr($('sync-qr'), url, 'リンク用 QR コード');
+  $('sync-code').textContent = j.code;
+  clearInterval(syncTimer);
+  const tick = () => {
+    const s = Math.max(0, Math.round((j.expiresAt! - Date.now()) / 1000));
+    $('sync-exp').textContent = s > 0 ? `スマホのカメラで QR を読み取るか、コードを入力してください（残り ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}）` : '期限切れです。もう一度発行してください。';
+    if (s <= 0) {
+      clearInterval(syncTimer);
+      $('sync-qr').replaceChildren();
+      $('sync-code').textContent = '';
+    }
+  };
+  tick();
+  syncTimer = window.setInterval(tick, 1000);
+}
+
+async function redeem(code: string): Promise<boolean> {
+  const c = normalizeLinkCode(code);
+  if (!c) {
+    $('sync-msg').textContent = 'コードは 8 文字（XXXX-XXXX）です';
+    return false;
+  }
+  const r = await api('/api/link/redeem', { method: 'POST', body: JSON.stringify({ code: c }) });
+  const j = (await r.json()) as CreditInfo & { error?: { message: string } };
+  if (!r.ok) {
+    $('sync-msg').textContent = j.error?.message ?? 'リンクできませんでした';
+    return false;
+  }
+  state.credit = j;
+  renderCredit();
+  $('sync-msg').textContent = `リンクしました。クレジット ${j.balance.toFixed(2)} を共有しています。`;
+  return true;
+}
+
+async function scanQr(): Promise<void> {
+  const BD = (window as unknown as { BarcodeDetector?: new (o: { formats: string[] }) => { detect(v: HTMLVideoElement): Promise<{ rawValue: string }[]> } }).BarcodeDetector;
+  if (!BD) return;
+  const video = $<HTMLVideoElement>('sync-video');
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+  } catch {
+    $('sync-msg').textContent = 'カメラを使えませんでした。コードを入力してください。';
+    return;
+  }
+  video.srcObject = stream;
+  video.hidden = false;
+  await video.play();
+  const det = new BD({ formats: ['qr_code'] });
+  const stop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    video.hidden = true;
+  };
+  const t0 = Date.now();
+  const loop = async () => {
+    if (!$<HTMLDialogElement>('sync').open || Date.now() - t0 > 60_000) return stop();
+    try {
+      const found = await det.detect(video);
+      const raw = found[0]?.rawValue;
+      if (raw) {
+        stop();
+        let code: string | null = null;
+        try {
+          code = linkCodeFromHash(new URL(raw).hash);
+        } catch {
+          code = normalizeLinkCode(raw);
+        }
+        if (code) {
+          $<HTMLInputElement>('sync-input').value = formatLinkCode(code);
+          await redeem(code);
+        } else $('sync-msg').textContent = 'NeuroMesh のリンク QR ではありません';
+        return;
+      }
+    } catch {
+      /* next frame */
+    }
+    requestAnimationFrame(() => void loop());
+  };
+  void loop();
+}
+
+function wireSync(): void {
+  $('sync-tab-issue').onclick = () => syncTab('issue');
+  $('sync-tab-enter').onclick = () => syncTab('enter');
+  $('sync-make').onclick = () => void makeLink();
+  $('sync-redeem').onclick = () => void redeem($<HTMLInputElement>('sync-input').value);
+  $('sync-scan').hidden = !('BarcodeDetector' in window) || !navigator.mediaDevices;
+  $('sync-scan').onclick = () => void scanQr();
+  $('sync-unlink').onclick = async () => {
+    if (!confirm('この端末のリンクを解除しますか？（この端末は空の新しいクレジットに戻ります）')) return;
+    const r = await api('/api/link/unlink', { method: 'POST', body: '{}' });
+    if (r.ok) {
+      state.credit = (await r.json()) as CreditInfo;
+      renderCredit();
+      $('sync-msg').textContent = 'リンクを解除しました';
+    }
+  };
+  $<HTMLDialogElement>('sync').addEventListener('close', () => clearInterval(syncTimer));
+}
+
+/** opened from a link QR (`#link=XXXX-XXXX`): confirm, redeem, drop the fragment */
+async function linkFromHash(): Promise<void> {
+  const code = linkCodeFromHash(location.hash);
+  if (!code) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  openSync('enter');
+  $<HTMLInputElement>('sync-input').value = formatLinkCode(code);
+  if (confirm(`リンクコード ${formatLinkCode(code)} でこの端末を PC のクレジットにリンクしますか？`)) await redeem(code);
+}
+
+// ---- contribute page -------------------------------------------------------------------------------------------------
+function cmdBox(text: string): HTMLElement {
+  const d = el('div', 'cmd', text);
+  const b = el('button', 'btn', 'コピー');
+  b.type = 'button';
+  b.onclick = () => void navigator.clipboard?.writeText(text).then(() => {
+    b.textContent = 'コピー済み';
+    setTimeout(() => (b.textContent = 'コピー'), 1200);
+  });
+  d.append(b);
+  return d;
+}
+
+let statsBox: HTMLElement | null = null;
+function renderContributeStats(): void {
+  if (!statsBox) return;
+  const s = state.stats;
+  statsBox.replaceChildren();
+  const kv = el('dl', 'kv');
+  const item = (k: string, v: string) => {
+    const d = el('div');
+    d.append(el('dt', '', k), el('dd', '', v));
+    kv.append(d);
+  };
+  item('オンラインワーカー', s ? String(s.workers) : '–');
+  item('生成スロット', s ? `${s.busy}/${s.slots}` : '–');
+  item('提供メモリ', s ? `${s.memGiB} GiB` : '–');
+  item('待機（優先/無料）', s ? `${s.queue.priority}/${s.queue.free}` : '–');
+  statsBox.append(kv);
+  if (s && s.workers === 0) {
+    statsBox.append(el('div', 'warn-box',
+      'いまプールにワーカーがいません。チャットの質問はキューで待機し、最初のワーカーが参加した時点で処理が始まります。' +
+      ' DeepSeek V4.1 Flash（IQ2_XXS）は本体 約 139 GB + Engram 110 GB（オンデマンド参照）。目安は VRAM + RAM の合計 160 GB 以上（例: 24 GB GPU + 192 GB RAM、または複数 PC を RPC で束ねる）。'));
+  }
+}
+
+function renderContribute(): void {
+  const wrap = $('contribute');
+  wrap.replaceChildren();
+  const status = el('section', 'card');
+  status.append(el('h2', '', `${MODEL_LABEL} プール`));
+  statsBox = el('div');
+  status.append(statsBox);
+  renderContributeStats();
+
+  const tok = el('section', 'card');
+  tok.append(el('h2', '', 'あなたのクレジットトークン'));
+  tok.append(el('p', '', 'ワーカーはこのトークンでクレジットを貯めます（貸出時間 × 提供メモリ + 処理トークン数、サーバー側で計算）。下のコマンドに埋め込み済みです。他人に見せないでください。'));
+  const row = el('div', 'token-row');
+  const code = el('code', '', `${token.slice(0, 6)}${'•'.repeat(18)}`);
+  const show = el('button', 'btn btn-secondary', '表示');
+  show.type = 'button';
+  show.onclick = () => {
+    code.textContent = code.textContent!.includes('•') ? token : `${token.slice(0, 6)}${'•'.repeat(18)}`;
+  };
+  const copy = el('button', 'btn btn-secondary', 'コピー');
+  copy.type = 'button';
+  copy.onclick = () => void navigator.clipboard?.writeText(token);
+  row.append(code, show, copy);
+  tok.append(row);
+
+  const steps = el('section', 'card');
+  steps.append(el('h2', '', 'ワーカーを起動する'));
+  const tabs = el('div', 'os-tabs');
+  const body = el('div');
+  body.style.display = 'grid';
+  body.style.gap = '10px';
+  const osNames: Record<Os, string> = { windows: 'Windows', mac: 'macOS', linux: 'Linux' };
+  const draw = () => {
+    tabs.replaceChildren();
+    for (const os of ['windows', 'mac', 'linux'] as Os[]) {
+      const b = el('button', 'seg-btn', osNames[os]);
+      b.type = 'button';
+      b.setAttribute('aria-selected', String(state.os === os));
+      b.onclick = () => {
+        state.os = os;
+        draw();
+      };
+      tabs.append(b);
+    }
+    const c = commandsFor(state.os, location.origin, token);
+    body.replaceChildren(
+      el('p', '', '前提: Node.js 22 以上と mainline llama.cpp（b12017 以降。llama-server / rpc-server を含む公式リリース）。'),
+      el('h3', '', '1. ワーカー CLI（単一ファイル・依存なし）'), cmdBox(c.download),
+      el('h3', '', '2. モデル（推奨: Abiray GSQ-RCO IQ2_XXS、本体 138.6 GB + Engram 110.6 GB を shard 6 としてリンク）'), cmdBox(c.model),
+      el('h3', '', '3. 起動（llama-server を自動起動して接続）'), cmdBox(c.start),
+      el('p', '', 'すでに llama-server を動かしている場合:'), cmdBox(c.startExisting),
+      el('h3', '', '複数台の PC で 1 つの DeepSeek を組む（llama.cpp RPC・信頼できる LAN 内のみ）'),
+      el('p', '', 'メモリを貸すだけの PC で次を実行し、表示された host:port を主 PC の start に --rpc-peers host:port,… で渡します。'),
+      cmdBox(c.rpc),
+      el('h3', '', 'SillyTavern / Cline / Claude Code から使う（ローカル API ブリッジ）'), cmdBox(c.serve),
+      el('p', '', 'OpenAI 互換: Base URL http://127.0.0.1:11435/v1 · モデル deepseek-v4.1-flash-uncensored。Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:11435'),
+    );
+  };
+  draw();
+  steps.append(tabs, body);
+
+  const priv = el('section', 'card');
+  priv.append(el('h2', '', 'プライバシー'));
+  priv.append(el('p', '', '通信はすべて Cloudflare（Durable Object）経由の WSS 中継で、利用者とワーカーは互いの IP アドレスを知りません。サーバーはプロンプトと出力を保存・ログ出力しません（実行中のメモリ上のみ）。ワーカー CLI も既定でプロンプト・出力を表示・保存しません。ただしワーカーの PC 上ではプロンプトが処理されるため、機密情報は送らないでください。'));
+  wrap.append(status, tok, steps, priv);
+}
+
+// ---- shell ---------------------------------------------------------------------------------------------------------
+function showMode(m: 'chat' | 'contribute'): void {
   $('mode-chat').setAttribute('aria-selected', String(m === 'chat'));
   $('mode-contribute').setAttribute('aria-selected', String(m === 'contribute'));
   $('chat-mode').hidden = m !== 'chat';
   $('contribute-mode').hidden = m !== 'contribute';
-  for (const f of modeListeners) f(m);
-  closeDrawer();
+  if (m === 'contribute') renderContribute();
 }
-$('mode-chat').addEventListener('click', () => setMode('chat'));
-$('mode-contribute').addEventListener('click', () => setMode('contribute'));
 
-const sidebar = $('sidebar');
-const scrim = $('scrim');
-function closeDrawer(): void {
-  sidebar.classList.remove('is-open');
-  scrim.hidden = true;
+function closeSidebar(): void {
+  $('sidebar').classList.remove('is-open');
+  $('scrim').hidden = true;
   $('menu').setAttribute('aria-expanded', 'false');
 }
-$('menu').addEventListener('click', () => {
-  const open = !sidebar.classList.contains('is-open');
-  sidebar.classList.toggle('is-open', open);
-  scrim.hidden = !open;
-  $('menu').setAttribute('aria-expanded', String(open));
-});
-scrim.addEventListener('click', closeDrawer);
 
-$('room-name').textContent = roomEntry.name;
-renderRooms($('rooms'), room, (id) => (id === room ? closeDrawer() : gotoRoom(id, 'chat')));
+async function boot(): Promise<void> {
+  await reloadPresets();
+  state.convs = await listConversations();
+  select(newConversation());
+  renderCredit();
+  wireSettings();
+  wireSync();
 
-// public pools: live device count and lent memory from the signaling server (GET /pools)
-const poolsUrl = poolsUrlOf(signalUrl());
-let poolStats: ReturnType<typeof parsePools> | null = null;
-const drawPools = () => renderPools($('pools'), PUBLIC_POOLS, poolStats, room, (id) => (id === room ? closeDrawer() : gotoRoom(id, 'chat')));
-async function refreshPools(): Promise<void> {
-  if (!poolsUrl) return;
-  try {
-    const r = await fetch(poolsUrl, { cache: 'no-store', referrerPolicy: 'no-referrer' });
-    if (r.ok) poolStats = parsePools(await r.json(), PUBLIC_POOLS);
-  } catch {
-    /* signaling host unreachable: keep the last numbers */
-  }
-  drawPools();
-}
-drawPools();
-void refreshPools();
-setInterval(() => void (document.hidden ? undefined : refreshPools()), 15_000);
-
-// contribution credit: an anonymous token of this browser (no login); the server computes every credit
-const creditToken = (() => {
-  try {
-    return deviceCreditToken(localStorage, (n) => crypto.getRandomValues(new Uint8Array(n)));
-  } catch {
-    return deviceCreditToken(null, (n) => crypto.getRandomValues(new Uint8Array(n)));
-  }
-})();
-const LEND_KEY = 'nm.lend';
-let lendGiB = (() => {
-  const v = Number(localStorage.getItem(LEND_KEY));
-  return (LEND_STEPS_GIB as readonly number[]).includes(v) ? v : defaultLendGiB((navigator as Navigator & { deviceMemory?: number }).deviceMemory, isPhone);
-})();
-const lendSliders: LendSlider[] = [];
-function setLend(g: number): void {
-  lendGiB = g;
-  try {
-    localStorage.setItem(LEND_KEY, String(g));
-  } catch {
-    /* private mode */
-  }
-  for (const s of lendSliders) s.set(g);
-  contrib.node?.setLend(g);
-  drawCredit();
-}
-let creditInfo: CreditInfo | null = null;
-const onCredit = (c: CreditInfo) => {
-  creditInfo = c;
-  (window as unknown as { __nmCredit?: CreditInfo }).__nmCredit = c;
-  drawCredit();
-};
-function drawCredit(): void {
-  const lending = contrib.node ? lendGiB : 0;
-  renderCredit($('credit'), creditInfo && { ...creditInfo, lending, rate: ratePerMinute(lending) }, lendGiB);
-}
-$('new-room').addEventListener('click', () => gotoRoom(randomRoom(), 'chat'));
-
-// invite (Add Device)
-const invite = new URL(location.pathname, location.href);
-invite.searchParams.set('join', room);
-for (const k of ['transport', 'ice']) if (params.get(k)) invite.searchParams.set(k, params.get(k)!);
-if (params.get('signal') && signalUrl() !== HOME_SIGNAL) invite.searchParams.set('signal', signalUrl());
-($('invite-link') as HTMLInputElement).value = invite.href;
-$('room-code').textContent = room;
-let qrDone = false;
-$('add-device').addEventListener('click', () => {
-  if (!qrDone) {
-    qrDone = true;
-    void renderQr($('qr'), invite.href);
-  }
-  ($('add-dialog') as HTMLDialogElement).showModal();
-});
-const copyBtn = (btnId: string, text: () => string) =>
-  $(btnId).addEventListener('click', () => {
-    void navigator.clipboard?.writeText(text()).then(() => {
-      const b = $(btnId);
-      b.textContent = 'コピーしました';
-      setTimeout(() => (b.textContent = 'コピー'), 1500);
-    });
-  });
-copyBtn('copy-invite', () => invite.href);
-copyBtn('copy-code', () => room);
-
-const inspector = new MeshInspector($('insp-body'));
-const log = inspector.log;
-
-// ------------------------------------------------------------------------------------------- state
-
-const env = await probeEnv();
-const backend: ComputeBackend = env.webgpu ? 'webgpu' : 'cpu';
-{
-  const warns = envWarnings(env);
-  for (const w of warns) log.add('warn', w);
-  const box = $('warnings');
-  box.replaceChildren(...warns.map((w) => el('p', '', w)));
-  box.hidden = warns.length === 0;
-  for (const w of iceResolved.warnings) log.add('warn', `ICE: ${w}`);
-}
-const cachePromise: Promise<ShardCache | null> = env.opfs ? openShardCache().catch(() => null) : Promise.resolve(null);
-
-const modelInput = $('model-url') as HTMLInputElement;
-const presetSel = $('model-preset') as HTMLSelectElement;
-const dev = params.get('dev') === '1';
-const presets: ModelPreset[] = modelPresets(import.meta.env, dev, location.href);
-const MODEL_KEY = 'nm.model';
-const loadSaved = (): { preset?: string; custom?: string } => {
-  try {
-    return JSON.parse(localStorage.getItem(MODEL_KEY) ?? '{}') as { preset?: string; custom?: string };
-  } catch {
-    return {};
-  }
-};
-// a deep link may only preselect a model on this hub (another host is typed in the Custom field by the user)
-const linkedModel = (() => {
-  try {
-    const u = new URL(params.get('model') ?? '', location.href);
-    return params.get('model') && isTrustedManifest(presets, u.href, location.href) ? u.href : null;
-  } catch {
-    return null;
-  }
-})();
-presetSel.replaceChildren(...presets.map((p) => Object.assign(document.createElement('option'), { value: p.id, textContent: p.label })));
-{
-  const saved = loadSaved();
-  const lp = linkedModel ? presetForUrl(presets, linkedModel) : undefined;
-  if (linkedModel && !lp) {
-    presetSel.value = 'custom';
-    modelInput.value = linkedModel;
-  } else {
-    presetSel.value = lp?.id ?? (presets.some((p) => p.id === saved.preset) ? saved.preset! : 'small');
-    if (presetSel.value === 'custom') modelInput.value = saved.custom ?? '';
-  }
-  // a public pool serves one model: its preset, fixed
-  if (pool && presets.some((p) => p.id === pool.preset)) {
-    presetSel.value = pool.preset;
-    presetSel.disabled = true;
-    presetSel.title = `${pool.label} 公開プールのモデル（変更するには自分のルームを使います）`;
-  }
-}
-/** the manifest URL chosen in the dropdown / Custom field (null while the Custom field is empty or invalid) */
-function chosenManifest(): { url: string | null; cross: boolean; error?: string } {
-  const p = presets.find((x) => x.id === presetSel.value)!;
-  if (p.url) return { url: p.url, cross: !isTrustedManifest(presets, p.url, location.href) };
-  const c = parseCustomUrl(modelInput.value, location.href);
-  return { url: c.url, cross: c.url ? !isTrustedManifest(presets, c.url, location.href) : c.crossOrigin, error: c.error };
-}
-/** dropdown -> description, Custom field visibility, cross-origin warning; keeps #model-url in sync with a preset */
-function syncModelUi(): void {
-  const p = presets.find((x) => x.id === presetSel.value)!;
-  $('model-preset-desc').textContent = p.note;
-  $('model-custom-field').hidden = p.id !== 'custom';
-  if (p.url) modelInput.value = p.url;
-  const c = chosenManifest();
-  const warn = $('model-cross-warn');
-  warn.hidden = !(c.cross && c.url);
-  warn.textContent = c.cross ? 'このハブ上でもプリセットでもないモデルです。参加端末はそれ以外の manifest を取得しないため層を担当できず、この端末だけで全層を計算します。' : '';
-  try {
-    // (a pool's fixed model is not remembered as this browser's choice)
-    if (!pool) localStorage.setItem(MODEL_KEY, JSON.stringify({ preset: p.id, custom: p.id === 'custom' ? modelInput.value : loadSaved().custom }));
-  } catch {
-    /* private mode */
-  }
-}
-syncModelUi();
-
-/** sidebar MODEL section: manifest summary and how much of it the OPFS cache holds */
-let manifestPreview: ModelManifest | null = null;
-/** generation of the model choice: a slow answer for an earlier choice must not overwrite a newer one */
-let modelInfoGen = 0;
-async function refreshModelInfo(): Promise<void> {
-  const box = $('model-info');
-  const gen = modelInfoGen;
-  try {
-    const chosen = chosenManifest();
-    if (!chosen.url) throw new Error(chosen.error ?? 'モデルを選んでください');
-    const url = new URL(chosen.url);
-    let m = manifestPreview;
-    if (!m) {
-      m = await readManifest(httpSource(new URL(url.href.slice(0, url.href.lastIndexOf('/') + 1))));
-      if (gen !== modelInfoGen) return;
-      manifestPreview = m;
-    }
-    const cache = await cachePromise;
-    const have = cache ? new Set((await cache.list()).map((x) => x.sha)) : null;
-    if (gen !== modelInfoGen) return;
-    const cached = have ? m.shards.filter((s) => have.has(s.sha256)) : [];
-    const { name, quant } = modelLabel(m);
-    const rows: [string, string][] = [
-      ['量子化', quant],
-      ['レイヤー', String(m.config.numLayers)],
-      ['OPFS', have ? `${cached.length}/${m.shards.length} · ${formatBytes(cached.reduce((a, s) => a + s.bytes, 0))}` : '無効'],
-    ];
-    const dl = el('dl', 'mi-rows');
-    for (const [k, v] of rows) dl.append(el('dt', '', k), el('dd', '', v));
-    box.replaceChildren(el('div', 'mi-name', name), dl);
-    refreshAll();
-  } catch (e) {
-    if (gen === modelInfoGen) box.replaceChildren(el('div', 'empty-note', `マニフェストを読めません: ${errMsg(e)}`));
-  }
-}
-function onModelChange(): void {
-  modelInfoGen++;
-  manifestPreview = null;
-  syncModelUi();
-  void refreshModelInfo();
-}
-modelInput.addEventListener('change', onModelChange);
-presetSel.addEventListener('change', onModelChange);
-// ICE servers field (settings): stored locally, applied on the next load
-{
-  const f = $('ice-servers') as HTMLTextAreaElement;
-  f.value = iceStored;
-  f.addEventListener('change', () => {
-    try {
-      if (f.value.trim()) localStorage.setItem(ICE_STORAGE_KEY, f.value);
-      else localStorage.removeItem(ICE_STORAGE_KEY);
-    } catch {
-      /* private mode */
-    }
-    $('ice-note').textContent = '保存しました。ページを再読み込みすると反映されます。';
-  });
-}
-
-// ---------------------------------------------------------------------------- origin state (used by chat and mutual aid)
-
-interface Turn {
-  role: 'user' | 'assistant';
-  content: string;
-}
-
-const host = {
-  sig: null as SignalingClient | null,
-  mesh: null as MeshConnector | null,
-  origin: null as Origin | null,
-  tokenizer: null as Tokenizer | null,
-  manifest: null as ModelManifest | null,
-  busy: false,
-  connecting: false,
-  rebalanceWanted: false,
-  phase: 'off' as MeshSummary['phase'],
-  healFrom: 'idle' as MeshSummary['phase'],
-  tokPerSec: null as number | null,
-  /** per-device bytes per decoded token (last answer) */
-  perTok: new Map<string, { out: number; in: number }>(),
-  lost: new Set<string>(),
-  history: [] as Turn[],
-  abort: null as AbortController | null,
-};
-
-// ---------------------------------------------------------------------------- mutual aid
-
-/**
- * One ledger per tab: work this tab's compute node gave to each origin, and work other devices' compute
- * nodes did for this tab's chat. When the tab both chats and contributes, its two signaling connections
- * pair (server-stamped, secret token), so other devices can serve contributors first.
- */
-const ledger = new ContributionLedger((originId) => contrib.node?.signaling?.peer(originId)?.paired);
-const pairToken = (() => {
-  const b = new Uint8Array(24);
-  crypto.getRandomValues(b);
-  return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-})();
-let pairing = false;
-// what other devices' compute nodes processed for this tab's chat, reported to the server's credit book (it pays them)
-const pendingWork = new Map<string, number>();
-ledger.onReceived = (peer, lt) => pendingWork.set(peer, (pendingWork.get(peer) ?? 0) + lt);
-setInterval(() => {
-  const sig = host.sig;
-  if (!sig?.open) return pendingWork.clear();
-  for (const [peer, lt] of pendingWork) {
-    try {
-      if (sig.peer(peer)) sig.reportWork(peer, lt);
-    } catch {
-      /* closing */
-    }
-  }
-  pendingWork.clear();
-}, CREDIT_RULES.heartbeatMs);
-/** compute peers that joined while this tab's own contributor was connecting (see connectHost) */
-const deferredJoins: PeerInfo[] = [];
-let onHostPeerJoined: ((p: PeerInfo) => void) | null = null;
-const flushDeferredJoins = () => {
-  for (const p of deferredJoins.splice(0)) if (p.peerId !== contrib.node?.id && host.sig?.peer(p.peerId)) onHostPeerJoined?.(p);
-};
-async function tryPair(): Promise<void> {
-  const a = host.sig;
-  const b = contrib.node?.signaling;
-  if (pairing || !a || !b || (a.pairedWith && a.pairedWith === contrib.node?.id)) return;
-  pairing = true;
-  try {
-    await Promise.all([a.pair(pairToken), b.pair(pairToken)]);
-    log.add('info', '互助モード: このタブの質問者と計算ノードを紐付けました');
-  } catch (e) {
-    console.debug(`pairing failed: ${errMsg(e)}`);
-  } finally {
-    pairing = false;
-    refreshAll();
-  }
-}
-
-// ---------------------------------------------------------------------------- contribute (compute)
-
-const contrib = {
-  node: null as ComputeNode | null,
-  busy: false,
-  status: 'off' as ContributeState['status'],
-  layers: null as { start: number; end: number } | null,
-  memBytes: null as number | null,
-  tokens: 0,
-  origins: new Set<string>(),
-  lastForward: 0,
-  message: undefined as string | undefined,
-};
-const cardSlider = new LendSlider('lend-contribute', lendGiB, (g) => setLend(g));
-const settingsSlider = new LendSlider('lend-settings', lendGiB, (g) => setLend(g));
-lendSliders.push(cardSlider, settingsSlider);
-$('lend-settings-slot').replaceWith(settingsSlider.root);
-const contributeCard = new ContributeCard($('contribute'), { join: () => void contributeJoin(), leave: () => void contributeLeave() }, cardSlider.root);
-drawCredit();
-let contributeShown = '';
-contributeRefresh = () => {
-  const computing = contrib.status === 'ready' && performance.now() - contrib.lastForward < 600;
-  const state: ContributeState = {
-    joined: !!contrib.node,
-    busy: contrib.busy,
-    status: computing ? 'computing' : contrib.status,
-    roomName: roomEntry.name,
-    backend,
-    gpu: env.webgpu ? env.gpuName : 'CPU（WebGPU なし）',
-    layers: contrib.layers,
-    tokens: contrib.tokens,
-    contribution: ledger.totalGiven,
-    memBytes: contrib.memBytes,
-    origins: contrib.origins.size,
-    mutualAid: { paired: !!(host.sig?.pairedWith && host.sig.pairedWith === contrib.node?.id), received: ledger.totalReceived },
-    message: contrib.message ?? (contrib.node || contrib.busy ? lastStatus : undefined),
+  $('mode-chat').onclick = () => showMode('chat');
+  $('mode-contribute').onclick = () => {
+    showMode('contribute');
+    closeSidebar();
   };
-  const shown = JSON.stringify(state);
-  if (shown === contributeShown) return;
-  contributeShown = shown;
-  contributeCard.update(state);
-};
-contributeRefresh();
-setInterval(() => contributeRefresh?.(), 500);
-
-async function contributeJoin(): Promise<void> {
-  if (contrib.node || contrib.busy) return;
-  contrib.busy = true;
-  contrib.status = 'connecting';
-  contrib.message = undefined;
-  status('シグナリングサーバーに接続中…');
-  const cache = await cachePromise;
-  await (navigator.storage?.persist?.().catch(() => false) ?? Promise.resolve(false));
-  try {
-    const node = await ComputeNode.start({
-      backend,
-      name: `${isPhone ? 'スマホ' : 'ブラウザ'} (${backend})`,
-      gpu: env.gpuName ?? 'CPU',
-      listen: false,
-      // weights + state of every origin served stay inside the GPU memory this device lends (slider)
-      memBudgetBytes: Math.round(lendGiB * 2 ** 30),
-      credit: { token: creditToken, lendGiB },
-      signalingUrl: signalUrl(),
-      room,
-      transport: transportPref,
-      iceServers,
-      openSource: async (manifestUrl) => {
-        // fetch only from this hub or the operator's preset URLs (a peer must not make this device fetch arbitrary URLs)
-        if (!isTrustedManifest(presets, manifestUrl, location.href)) throw new Error('manifest is neither on this hub nor a preset');
-        return openCached(manifestUrl, cache);
-      },
-      onEvent: onComputeEvent,
-      ledger,
-      log: (m: string) => console.debug(m),
-    });
-    contrib.node = node;
-    node.signaling?.on('credit', onCredit);
-    if (node.signaling?.lastCredit) onCredit(node.signaling.lastCredit);
-    void tryPair();
-    contrib.status = 'waiting';
-    (window as unknown as { __nmNodeId?: string }).__nmNodeId = node.id;
-    log.add('join', 'Contribute: ルームに参加しました');
-    void refreshPools();
-    status('参加しました。質問者からの割り当てを待っています。');
-  } catch (e) {
-    contrib.status = 'off';
-    contrib.message = `接続できません: ${errMsg(e)}`;
-    status(`接続できません: ${errMsg(e)}`);
-  } finally {
-    contrib.busy = false;
-    flushDeferredJoins(); // peers that joined meanwhile, minus our own compute node
-    contributeRefresh?.();
-    refreshAll();
-  }
-}
-
-async function contributeLeave(): Promise<void> {
-  const n = contrib.node;
-  if (!n) return;
-  contrib.busy = true;
-  contributeRefresh?.();
-  await n.close().catch(() => undefined);
-  Object.assign(contrib, { node: null, busy: false, status: 'off', layers: null, memBytes: null, message: undefined });
-  contrib.origins.clear();
-  log.add('leave', 'Contribute: ルームから退出しました');
-  drawCredit();
-  void refreshPools();
-  status('退出しました。');
-  refreshAll();
-}
-
-function onComputeEvent(e: ComputeEvent): void {
-  switch (e.type) {
-    case 'loading':
-      contrib.status = 'loading';
-      contrib.layers = e.range;
-      contrib.origins.add(e.origin);
-      status(`Layer ${e.range.start}–${e.range.end - 1} の重み（${e.shards} シャード）を取得・検証中…`);
-      break;
-    case 'assigned':
-      contrib.status = 'ready';
-      contrib.layers = e.range;
-      contrib.origins.add(e.origin);
-      contrib.memBytes = e.weightBytes + e.kvBytes || contrib.memBytes;
-      status(`Layer ${e.range.start}–${e.range.end - 1} を担当（読み込み ${(e.loadMs / 1000).toFixed(1)} s${e.cachedShards ? `、OPFS キャッシュ ${e.cachedShards} シャード` : ''}${e.reused ? '、重み再利用' : ''}）`);
-      void refreshModelInfo();
-      break;
-    case 'forward':
-      contrib.tokens += e.nTok;
-      contrib.lastForward = performance.now();
-      break;
-    case 'released':
-      contrib.status = 'waiting';
-      contrib.layers = null;
-      contrib.memBytes = null;
-      status('質問者が切断しました。次の割り当てを待っています。');
-      break;
-    case 'error':
-      status(`エラー: ${e.message}`);
-      break;
-    default:
-      break;
-  }
-  refreshAll();
-}
-
-// ------------------------------------------------------------------------------------ chat (origin)
-
-const chatView = new ChatView($('chat'), $('chat-scroll'));
-
-/** compute peers in the room (signaling view), minus this tab's own compute node */
-const roomCompute = (): PeerInfo[] =>
-  (host.sig?.peers() ?? []).filter((p) => p.role === 'compute' && p.peerId !== contrib.node?.id && p.peerId !== host.sig?.pairedWith && !(contrib.busy && !contrib.node));
-
-async function connectHost(): Promise<void> {
-  if (host.sig || host.connecting) return;
-  host.connecting = true;
-  try {
-    host.sig = await SignalingClient.connect(signalUrl(), { room, role: 'origin', meta: { name: 'Host', gpu: (env.gpuName ?? '').slice(0, 128) }, credit: creditToken });
-    host.sig.on('credit', onCredit);
-    if (host.sig.lastCredit) onCredit(host.sig.lastCredit);
-  } catch (e) {
-    status(`シグナリングに接続できません: ${errMsg(e)}`);
-    log.add('error', `シグナリングに接続できません: ${errMsg(e)}`);
-    return;
-  } finally {
-    host.connecting = false;
-  }
-  host.mesh = await MeshConnector.create({ signaling: host.sig, transport: transportPref, iceServers, log: (m: string) => console.debug(m) });
-  void tryPair();
-  log.add('info', `${roomEntry.name} を開きました。「Add Device」の招待リンクか QR から参加できます。`);
-  onHostPeerJoined = (p) => {
-    if (p.role !== 'compute' || p.peerId === contrib.node?.id) return refreshAll();
-    // this tab is joining as a contributor right now: the newcomer may be our own compute node (its id is
-    // known only once the join finishes); decide after it
-    if (contrib.busy && !contrib.node) {
-      deferredJoins.push(p);
-      return refreshAll();
-    }
-    host.lost.delete(p.peerId);
-    const gpu = metaStr(p.meta, 'gpu', '');
-    log.add('join', `${metaStr(p.meta, 'name', p.peerId.slice(0, 6))} が参加しました${gpu ? `（${gpu}）` : ''}`);
-    const o = host.origin;
-    if (o) {
-      void o
-        .addPeer({ id: p.peerId })
-        .then((s) => {
-          log.add('info', `${s.name || s.id.slice(0, 6)} と ${s.transport === 'rtc' ? 'WebRTC P2P' : s.transport === 'relay' ? 'リレー' : s.transport} で接続しました。次の質問から層を再配置します。`);
-          host.rebalanceWanted = true;
-          refreshAll();
-        })
-        .catch((e) => log.add('warn', `${p.peerId.slice(0, 6)} に接続できません: ${errMsg(e)}`));
-    }
-    refreshAll();
+  for (const b of document.querySelectorAll<HTMLElement>('[data-goto="contribute"]')) b.onclick = () => showMode('contribute');
+  $('new-chat').onclick = () => {
+    if (state.gen) return;
+    select(newConversation());
+    closeSidebar();
   };
-  host.sig.on('peer-joined', (p) => onHostPeerJoined?.(p));
-  host.sig.on('peer-left', (id) => {
-    const name = host.origin?.peerSummary(id)?.name;
-    if (host.origin?.plan.some((s) => s.nodeId === id)) {
-      log.add('leave', `${name || id.slice(0, 6)} が退出しました`);
-      host.lost.add(id);
-      if (!host.busy) host.rebalanceWanted = true;
-    }
-    refreshAll();
-  });
-  status('準備OK — 「メッシュを開始」を押すと、参加済みの端末に層を割り当てて推論を始めます。');
-  refreshAll();
-}
-
-/** weights (embed + head + the origin's layers) and state the origin holds for a plan */
-const originMemOf = (plan: PlanStage[]): number | null => {
-  const m = host.manifest;
-  if (!m) return null;
-  const mine = plan.filter((s) => s.nodeId === 'origin');
-  const bytes = m.shards.filter((s) => s.kind !== 'layer' || mine.some((p) => s.layer! >= p.start && s.layer! < p.end)).reduce((a, s) => a + s.bytes, 0);
-  return bytes + mine.reduce((a, s) => a + stageStateBytes(m.config, s, MAX_SEQ), 0);
-};
-
-/** first load of the origin: cache hits and start time for the progress line */
-let cacheHits = 0;
-let loadT0 = 0;
-let loadPhase = '';
-const onOriginEvent = (e: OriginEvent) => {
-  const o = host.origin;
-  const metaName = (id: string) => {
-    const n = host.sig?.peer(id)?.meta?.name;
-    return typeof n === 'string' ? n.slice(0, 64) : '';
+  $('open-settings').onclick = () => openSettings();
+  $('menu').onclick = () => {
+    $('sidebar').classList.add('is-open');
+    $('scrim').hidden = false;
+    $('menu').setAttribute('aria-expanded', 'true');
   };
-  const nameOf = (id: string) => (id === 'origin' ? 'Host' : o?.peerSummary(id)?.name || metaName(id) || id.slice(0, 6));
-  switch (e.type) {
-    case 'load': {
-      // parallel download + layer-by-layer GPU upload: one line that only moves forward
-      const pct = e.totalBytes ? Math.floor((100 * e.loadedBytes) / e.totalBytes) : 100;
-      if (e.what !== loadPhase) {
-        loadPhase = e.what;
-        loadT0 = performance.now();
-      }
-      const secs = (performance.now() - loadT0) / 1000;
-      const rate = secs > 1 ? ` · ${(e.loadedBytes / 2 ** 20 / secs).toFixed(0)} MiB/s` : '';
-      const cached = cacheHits ? ` · キャッシュ ${cacheHits}` : '';
-      if (e.what === 'embed-head') status(`ダウンロード中 Embedding・LM Head ${e.loaded}/${e.total} シャード · ${pct}%${rate}${cached}`);
-      else if (e.uploaded < e.uploadTotal || e.loaded < e.total)
-        status(`ダウンロード中 ${e.loaded}/${e.total} シャード · ${pct}%${rate} · GPU 転送 ${e.uploaded}/${e.uploadTotal} 層${cached}`);
-      break;
-    }
-    case 'plan':
-      if (host.lost.size) {
-        const gone = [...host.lost];
-        setTimeout(() => {
-          for (const id of gone) host.lost.delete(id);
-          refreshAll();
-        }, 5000);
-      }
-      log.add('plan', `層の割り当て: ${e.plan.map((s) => `${nameOf(s.nodeId)} ${formatLayerRanges([s])}`).join(' → ')}`);
-      break;
-    case 'peer-lost':
-      for (const id of e.ids) host.lost.add(id);
-      log.add('leave', `計算ノードを喪失: ${e.ids.map((id) => id.slice(0, 6)).join(', ')}`);
-      break;
-    case 'heal-start':
-      host.healFrom = host.phase;
-      host.phase = 'healing';
-      log.add('heal', '自己修復中: 残りのデバイスで層を再配置しています…');
-      break;
-    case 'healed':
-      if (host.phase === 'healing') host.phase = host.healFrom;
-      if (roomCompute().some((p) => !o?.peers().some((q) => q.id === p.peerId))) host.rebalanceWanted = true;
-      log.add('heal', `自己修復完了（${e.ms.toFixed(0)} ms）。確定済みトークンを再計算して生成を続けます。`);
-      break;
-    case 'peer-refused':
-      log.add('warn', `${nameOf(e.id)} が層の担当を断りました: ${e.reason}（以後の割り当てから外します）`);
-      break;
-    case 'heal-failed':
-      log.add('error', `自己修復に失敗: ${e.reason}`);
-      break;
-    default:
-      break;
-  }
-  refreshAll();
-};
-
-function devicesView(): DeviceView[] {
-  const o = host.origin;
-  const plan = o?.plan ?? [];
-  const layersOf = (id: string) => plan.filter((s) => s.nodeId === id).map((s) => ({ start: s.start, end: s.end }));
-  const active = host.phase === 'prefill' || host.phase === 'decode';
-  if (!host.sig) {
-    // contribute only: this device
-    if (!contrib.node) return [];
-    const st = contrib.status === 'waiting' || contrib.status === 'off' ? 'connecting' : contrib.status;
-    return [{ id: contrib.node.id, name: 'このデバイス', role: 'peer', kind: isPhone ? 'phone' : 'laptop', layers: contrib.layers ? [contrib.layers] : [], status: st, gpu: env.gpuName ?? undefined }];
-  }
-  const out: DeviceView[] = [
-    { id: 'origin', name: 'このデバイス', role: 'host', kind: isPhone ? 'phone' : 'laptop', layers: layersOf('origin'), status: active ? 'computing' : o ? 'ready' : host.busy ? 'loading' : 'connecting', gpu: env.gpuName ?? 'CPU', transport: 'local' },
-  ];
-  const known = new Set<string>();
-  for (const p of o?.peers() ?? []) {
-    known.add(p.id);
-    const inPlan = plan.some((s) => s.nodeId === p.id);
-    const t = host.perTok.get(p.id);
-    out.push({ id: p.id, name: p.name || p.id.slice(0, 6), role: 'peer', kind: kindOf(p.name), layers: layersOf(p.id), status: inPlan ? (active ? 'computing' : 'ready') : 'connecting', gpu: p.gpu, transport: p.transport, rttMs: p.rttMs ?? undefined, outPerTok: t?.out, inPerTok: t?.in });
-  }
-  for (const p of roomCompute()) {
-    if (known.has(p.peerId)) continue;
-    const name = metaStr(p.meta, 'name', p.peerId.slice(0, 6));
-    out.push({ id: p.peerId, name, role: 'peer', kind: kindOf(name), layers: [], status: 'connecting', gpu: metaStr(p.meta, 'gpu', '') || undefined });
-  }
-  for (const id of host.lost) if (!out.some((n) => n.id === id)) out.push({ id, name: id.slice(0, 6), role: 'peer', kind: 'laptop', layers: [], status: 'lost' });
-  return out;
-}
-
-let specStats: MeshSummary['spec'] = null;
-/** speculative decoding: 'ngram' (adaptive number of drafts), 'ngram-fixed' (always K) or 'off'; ?spec= presets it */
-const specMode = (): string => ($('spec') as HTMLSelectElement).value;
-{
-  const preset = params.get('spec');
-  if (preset === 'off' || preset === 'ngram' || preset === 'fixed') ($('spec') as HTMLSelectElement).value = preset === 'fixed' ? 'ngram-fixed' : preset;
-}
-function refreshAll(): void {
-  const o = host.origin;
-  // machine-readable state for automated end-to-end checks (ids, plan, transports — no text)
-  (window as unknown as { __nmState?: unknown }).__nmState = {
-    room,
-    mode,
-    ready: !!o,
-    plan: o?.plan ?? [],
-    peers: o?.peers().map((p) => ({ id: p.id, transport: p.transport, rttMs: p.rttMs })) ?? [],
-    signalingPeers: roomCompute().map((p) => p.peerId),
-    contributing: contrib.node ? { id: contrib.node.id, layers: contrib.layers, tokens: contrib.tokens } : null,
+  $('scrim').onclick = closeSidebar;
+  $('wipe').onclick = async () => {
+    if (!confirm('この端末に保存した会話履歴をすべて消去します。元に戻せません。よろしいですか？')) return;
+    state.gen?.cancel();
+    await wipeConversations();
+    state.convs = [];
+    select(newConversation());
   };
-  const devices = devicesView();
-  renderDevices($('devices'), devices);
-  const nDev = o ? 1 + new Set(o.plan.filter((s) => s.nodeId !== 'origin').map((s) => s.nodeId)).size : devices.filter((d) => d.status !== 'lost').length || 1;
-  const summary: MeshSummary = { devices: nDev, tokPerSec: host.tokPerSec, phase: host.phase, spec: specStats };
-  const pill = $('mesh-pill');
-  pill.classList.toggle('is-live', !!o && host.phase !== 'healing');
-  pill.classList.toggle('is-warn', host.phase === 'healing' || (!o && host.busy));
-  $('pill-text').replaceChildren(
-    el('span', '', `${nDev} Device${nDev === 1 ? '' : 's'}`),
-    el('span', '', ` · ${host.tokPerSec == null ? '—' : formatNum(host.tokPerSec, 1)} tok/s`),
-    el('span', 'pill-sp', ' · Split-Privacy'),
-  );
-  inspector.update(
-    devices.filter((d) => d.status !== 'lost'),
-    host.manifest?.config.numLayers ?? manifestPreview?.config.numLayers ?? 0,
-    summary,
-  );
-  // welcome card
-  const mp = host.manifest ?? manifestPreview;
-  const rows: [string, string][] = [
-    ['モデル', mp ? modelLabel(mp).name : '—'],
-    ['参加デバイス', `${roomCompute().length} 台 + このデバイス`],
-    ['計算', env.webgpu ? 'WebGPU' : 'CPU'],
-  ];
-  $('start-summary').replaceChildren(
-    ...rows.map(([k, v]) => {
-      const r = el('div', 'ss-row');
-      r.append(el('span', 'ss-k', k), el('span', 'ss-v', v));
-      return r;
-    }),
-  );
-  $('welcome').hidden = !!o && !chatView.empty;
-  const sb = $('start') as HTMLButtonElement;
-  sb.disabled = !!o || host.busy || !host.sig;
-  sb.textContent = o ? '開始済み' : host.busy ? '準備中…' : 'メッシュを開始';
-}
-
-modeListeners.push((m) => {
-  if (m === 'chat') void connectHost();
-  refreshAll();
-});
-
-const startBtn = $('start') as HTMLButtonElement;
-const sendBtn = $('send') as HTMLButtonElement;
-const stopBtn = $('stop') as HTMLButtonElement;
-const promptBox = $('prompt') as HTMLTextAreaElement;
-sendBtn.disabled = true;
-
-startBtn.addEventListener('click', async () => {
-  if (host.origin || host.busy || !host.sig || !host.mesh) return;
-  host.busy = true;
-  refreshAll();
-  try {
-    const cache = await cachePromise;
-    await (navigator.storage?.persist?.().catch(() => false) ?? Promise.resolve(false));
-    const chosen = chosenManifest();
-    if (!chosen.url) throw new Error(chosen.error ?? 'モデルを選んでください');
-    const manifestUrl = chosen.url;
-    if (!isTrustedManifest(presets, manifestUrl, location.href))
-      log.add('warn', '参加端末はこのハブ上のモデルとプリセットのモデルしか取得しません（任意 URL を取得させない安全策）。この URL では参加端末は層を担当できず、この端末が全層を計算します。');
-    status('マニフェストとトークナイザを取得中…');
-    cacheHits = 0;
-    loadPhase = '';
-    // shards arrive in parallel: the 'load' events of the origin draw the progress line, this only counts cache hits
-    const opened = await openCached(manifestUrl, cache, (kind) => {
-      if (kind === 'hit') cacheHits++;
-    });
-    host.manifest = opened.manifest;
-    host.tokenizer = tokenizerFromJson(JSON.parse(new TextDecoder().decode(await opened.source.readFile(host.manifest.tokenizer ?? 'tokenizer.json'))));
-    const peers = roomCompute().map((p) => ({ id: p.peerId }));
-    status(`計算デバイス ${peers.length} 台に層を割り当て中…`);
-    const t0 = performance.now();
-    host.origin = await Origin.create({
-      source: opened.source,
-      sourceVerified: true,
-      manifestUrl,
-      backend,
-      peers,
-      dialer: host.mesh,
-      signaling: host.sig,
-      id: host.sig.peerId,
-      codec: (v => (v === 'auto' ? undefined : (v as ActCodec)))(($('codec') as HTMLSelectElement).value),
-      maxSeq: MAX_SEQ,
-      requireAllPeers: false,
-      onEvent: onOriginEvent,
-      ledger,
-      log: (m) => console.debug(m),
-    });
-    host.phase = 'idle';
-    // devices that joined while the mesh was starting: connect them now, they get layers on the next question
-    const o = host.origin;
-    const have = new Set(o.peers().map((p) => p.id));
-    for (const p of roomCompute()) {
-      if (have.has(p.peerId) || peers.some((q) => q.id === p.peerId)) continue;
-      void o
-        .addPeer({ id: p.peerId })
-        .then(() => {
-          host.rebalanceWanted = true;
-          refreshAll();
-        })
-        .catch((e) => log.add('warn', `${p.peerId.slice(0, 6)} に接続できません: ${errMsg(e)}`));
+  $('stop').onclick = () => state.gen?.cancel();
+  const prompt = $<HTMLTextAreaElement>('prompt');
+  const grow = () => {
+    prompt.style.height = 'auto';
+    prompt.style.height = `${Math.min(220, prompt.scrollHeight)}px`;
+  };
+  prompt.oninput = grow;
+  prompt.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      $<HTMLFormElement>('chat-form').requestSubmit();
     }
-    const mem = originMemOf(o.plan);
-    log.add('info', `準備完了（${((performance.now() - t0) / 1000).toFixed(1)} s）。OPFS キャッシュ: ヒット ${opened.stats.hits} / 取得 ${opened.stats.misses} シャード。このデバイスの使用メモリ ${formatBytes(mem)}。`);
-    status(`${host.manifest.modelId} 準備完了 — このデバイスは Embedding・先頭 ${o.plan[0].end} 層・末尾層・LM Head を担当`);
-    sendBtn.disabled = false;
-    void refreshModelInfo();
-    void o.probe(3000).then(refreshAll);
-    setInterval(() => void (host.origin && !host.busy ? host.origin.probe(3000).then(refreshAll) : undefined), 3000);
-    promptBox.focus();
-  } catch (e) {
-    status(`開始できません: ${errMsg(e)}`);
-    log.add('error', `開始できません: ${errMsg(e)}`);
-    host.origin = null;
-  } finally {
-    host.busy = false;
-    refreshAll();
-  }
-});
-
-const autoGrow = () => {
-  promptBox.style.height = 'auto';
-  promptBox.style.height = `${Math.min(200, promptBox.scrollHeight)}px`;
-};
-promptBox.addEventListener('input', autoGrow);
-promptBox.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+  };
+  $<HTMLFormElement>('chat-form').onsubmit = (e) => {
     e.preventDefault();
-    ($('chat-form') as HTMLFormElement).requestSubmit();
-  }
-});
-stopBtn.addEventListener('click', () => host.abort?.abort());
-$('new-chat').addEventListener('click', () => {
-  if (host.busy) return;
-  host.history = [];
-  chatView.clear();
-  setMode('chat');
-  refreshAll();
-  promptBox.focus();
-});
+    const text = prompt.value.trim();
+    if (!text || state.gen) return;
+    prompt.value = '';
+    grow();
+    void send(text);
+  };
 
-$('chat-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const text = promptBox.value.trim();
-  const o = host.origin;
-  const tokenizer = host.tokenizer;
-  const manifest = host.manifest;
-  if (!text || !o || !tokenizer || !manifest || host.busy) return;
-  host.busy = true;
-  host.abort = new AbortController();
-  sendBtn.hidden = true;
-  stopBtn.hidden = false;
-  promptBox.value = '';
-  autoGrow();
-  chatView.addUser(text);
-  const userTurn: Turn = { role: 'user', content: text };
-  host.history.push(userTurn);
-  $('welcome').hidden = true;
-  const out = chatView.startAssistant();
-  (window as unknown as { __nmProgress?: number; __nmLast?: unknown }).__nmProgress = 0;
-  (window as unknown as { __nmLast?: unknown }).__nmLast = undefined;
-  try {
-    if (host.rebalanceWanted) {
-      status('参加・退出したデバイスを反映して層を再配置中…');
-      await o.rebalance();
-      host.rebalanceWanted = false; // only once it worked: a failed rebalance is retried next time
-    } else await o.reset();
-    const messages: ChatMessage[] = host.history.map((t) => ({ role: t.role, content: t.content }));
-    const ids = encodeChat(tokenizer, messages, { addGenerationPrompt: true, enableThinking: false, template: chatTemplateFor(manifest.config.arch) });
-    const dec = tokenizer.createStreamDecoder({ skipSpecial: true });
-    if (MAX_SEQ - ids.length < 2) throw new Error(`会話が長すぎます（コンテキスト ${MAX_SEQ} トークン）。新しいルームで始めてください。`);
-    const maxNew = Math.max(1, Math.min(MAX_SEQ - ids.length, Number(($('max-new') as HTMLInputElement).value) || 256));
-    let answer = '';
-    host.phase = 'prefill';
-    status(`プロンプト ${ids.length} トークンを処理中（テキストはこのデバイスから出ません）…`);
-    const s0 = o.stats();
-    let decodeStart = 0;
-    let decodeBase = 0;
-    const snapLinks = () => new Map([...o.links].map(([id, l]) => [id, { s: l.stats.bytesSent, r: l.stats.bytesReceived }]));
-    let linkAt = snapLinks();
-    refreshAll();
-    const r = await o.generate(ids, {
-      maxNewTokens: maxNew,
-      stopTokens: manifest.config.eosTokenIds,
-      signal: host.abort.signal,
-      // speculative decoding: n-gram drafts verified K=4 at a time in one pipeline round trip (?spec=off / settings to disable)
-      ...(specMode() !== 'off' ? { draft: new NgramDrafter(), draftK: 4, draftAdaptive: specMode() === 'ngram' } : {}),
-      // ?greedy: deterministic decoding (automated single-vs-distributed comparisons)
-      ...(params.has('greedy') ? { temperature: 0 } : { temperature: 0.7, topP: 0.8, topK: 20, seed: (Math.random() * 2 ** 31) | 0 }),
-      onToken: (id, i) => {
-        (window as unknown as { __nmProgress?: number }).__nmProgress = i + 1;
-        const piece = dec.push(id);
-        answer += piece;
-        out.append(piece);
-      },
-      onStep: ({ step, replay }) => {
-        const emitted = (window as unknown as { __nmProgress?: number }).__nmProgress ?? 0;
-        if (step === 0 || replay) {
-          // the prefill, or a replay of the whole history after a self-heal: per-token rates restart after it
-          host.phase = 'decode';
-          decodeStart = performance.now();
-          decodeBase = emitted;
-          linkAt = snapLinks();
-        } else {
-          const decoded = emitted - decodeBase;
-          if (decoded <= 0) return;
-          host.tokPerSec = (decoded * 1000) / (performance.now() - decodeStart);
-          for (const [id, l] of o.links) {
-            const a = linkAt.get(id);
-            if (a) host.perTok.set(id, { out: (l.stats.bytesSent - a.s) / decoded, in: (l.stats.bytesReceived - a.r) / decoded });
-          }
-          if (step % 4 === 0) refreshAll();
-        }
-      },
-    });
-    const tail = dec.flush();
-    answer += tail;
-    out.append(tail);
-    host.history.push({ role: 'assistant', content: answer });
-    const s1 = o.stats();
-    const devices = 1 + new Set(o.plan.filter((s) => s.nodeId !== 'origin').map((s) => s.nodeId)).size;
-    const meta = [`${formatNum(r.decodeTokPerSec, 1)} tok/s`, `${devices} device${devices === 1 ? '' : 's'}`, `${r.tokens.length} tok`, `prefill ${r.prefillMs.toFixed(0)} ms`];
-    if (r.recoveries.length) meta.push(`自己修復 ${r.recoveries.length} 回（${r.recoveries.map((x) => `${x.ms.toFixed(0)} ms`).join(', ')}）`);
-    if (r.spec && r.spec.verifySteps) {
-      specStats = { meanAccepted: r.spec.meanAccepted, acceptRate: r.spec.acceptRate, steps: r.spec.verifySteps };
-      meta.push(`spec ${formatNum(r.spec.meanAccepted, 2)} tok/step · 受理 ${Math.round(r.spec.acceptRate * 100)}%`);
-      log.add('spec', `投機デコード: 検証 ${r.spec.verifySteps} 回・提案 ${r.spec.proposed}・受理 ${r.spec.accepted}（受理率 ${Math.round(r.spec.acceptRate * 100)}%、平均 ${formatNum(r.spec.meanAccepted, 2)} トークン/検証）${r.spec.discardedBatches ? `・切断で破棄 ${r.spec.discardedBatches} バッチ` : ''}`);
-    }
-    if (r.aborted) meta.push('停止');
-    out.finish(meta);
-    host.tokPerSec = r.decodeTokPerSec || host.tokPerSec;
-    status(`${meta.join(' · ')} · 通信 ${((s1.bytesSent - s0.bytesSent) / 1024).toFixed(0)} KB 送信 / ${((s1.bytesReceived - s0.bytesReceived) / 1024).toFixed(0)} KB 受信`);
-    // machine-readable record for automated end-to-end checks (numbers only, no text)
-    (window as unknown as { __nmLast?: unknown }).__nmLast = { tokens: r.tokens, prefillMs: r.prefillMs, decodeTokPerSec: r.decodeTokPerSec, recoveries: r.recoveries, plan: o.plan, bytesSent: s1.bytesSent - s0.bytesSent, bytesReceived: s1.bytesReceived - s0.bytesReceived, aborted: !!r.aborted, spec: r.spec ?? null };
-  } catch (e) {
-    out.fail(errMsg(e));
-    // this turn (and an assistant answer already recorded for it) leaves the conversation
-    const at = host.history.indexOf(userTurn);
-    if (at >= 0) host.history.splice(at);
-    log.add('error', `生成に失敗: ${errMsg(e)}`);
-    status(`生成に失敗: ${errMsg(e)}`);
-  } finally {
-    host.phase = 'idle';
-    host.busy = false;
-    host.abort = null;
-    void host.origin?.probe(3000).then(refreshAll);
-    sendBtn.hidden = false;
-    stopBtn.hidden = true;
-    sendBtn.disabled = false;
-    refreshAll();
-  }
-});
+  void refreshStats();
+  setInterval(() => void refreshStats(), 8000);
+  void refreshCredit();
+  pool.connect().catch(() => setStatus('プールに接続できません（再送信で再接続します）'));
+  await linkFromHash();
+  window.addEventListener('hashchange', () => void linkFromHash());
+}
 
-window.addEventListener('beforeunload', () => {
-  void host.origin?.close();
-  host.sig?.close();
-  void contrib.node?.close();
-});
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeDrawer();
-});
-
-void refreshModelInfo();
-setMode(mode);
-if (mode === 'contribute') status('「参加して計算を提供」を押すと、このデバイスがルームの計算に加わります。');
+void boot();
