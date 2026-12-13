@@ -24,7 +24,7 @@ new_sqlite_classes = ["PoolDO"]
 
 [vars]
 # GitHub repository whose Releases carry the launcher binaries (.github/workflows/release.yml on a v* tag)
-RELEASE_REPO = "ppkk12/x"
+RELEASE_REPO = "ppkk12/neuromesh"
 
 # more vars (defaults are in src/pool/constants.ts; TEST_MODE must stay unset in production)
 # FREE_BURST = "5"       # free-lane jobs per account (burst)
