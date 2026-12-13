@@ -2,10 +2,11 @@
 Real-model check of DeepSeek-V4.1-Flash-1017 Uncensored (GSQ-RCO IQ2_XXS) on Modal with mainline llama.cpp.
 
 Cost control (every function has a hard timeout, so the worst case is bounded):
-  1. download  - CPU only (4 cores, 16 GiB), <= 45 min  -> worst case ~ $0.25
-  2. serve     - 1x H100 + 16 cores + 192 GiB, <= 15 min -> worst case ~ $1.65
-The ~138.6 GB backbone does not fit one 80 GB H100: the routed experts of the last layers stay in CPU RAM
-(`--n-cpu-moe`), everything else is offloaded. The 110.6 GB Engram table is shard 6 (mmap, read on demand).
+  1. download  - CPU only (4 cores, 16 GiB), <= 45 min  -> measured 12 min, ~ $0.07
+  2. serve     - 1x H200 (141 GB) + 16 cores + 128 GiB, <= 11 min -> worst case ~ $1.25 (+ container start)
+The 138.6 GB backbone almost fits the H200: the routed experts of the last few layers stay in CPU RAM
+(`--n-cpu-moe`, raised automatically when the GPU runs out of memory), everything else is offloaded. The 110.6 GB
+Engram table is shard 6 (mmap, read on demand).
 
 usage:
   modal run tools/modal/deepseek_bench.py::download
@@ -53,7 +54,7 @@ def download():
     print(json.dumps({"seconds": round(time.time() - t0), "gb": round(total / 1e9, 2), "files": sorted(os.listdir(MODEL_DIR))}))
 
 
-def _post(url, body, timeout=600):
+def _post(url, body, timeout=180):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
@@ -65,13 +66,32 @@ PROMPTS = [
 ]
 
 
-@app.function(image=llama_image, gpu="H100", cpu=16, memory=192 * 1024, timeout=15 * 60, volumes={"/models": vol})
-def serve(n_cpu_moe: int = 14, ctx: int = 8192, hold_seconds: int = 420):
+@app.function(image=llama_image, gpu="H200", cpu=16, memory=128 * 1024, timeout=11 * 60, volumes={"/models": vol})
+def serve(n_cpu_moe: int = 5, n_ctx: int = 8192, hold_seconds: int = 240):
     t0 = time.time()
+    state["tunnel"] = None
+    state["done"] = False
+    for attempt in range(3):
+        proc, tail = _start(n_cpu_moe, n_ctx)
+        if _wait_ready(proc, tail, t0):
+            break
+        oom = any("out of memory" in l.lower() or "failed to allocate" in l.lower() for l in tail)
+        print("\n".join(tail[-25:]))
+        if not oom or attempt == 2:
+            raise RuntimeError("llama-server failed to load")
+        n_cpu_moe += 6
+        print(f"GPU out of memory: retrying with --n-cpu-moe {n_cpu_moe}")
+    load_s = round(time.time() - t0)
+    print(f"loaded in {load_s}s with --n-cpu-moe {n_cpu_moe}")
+    print("\n".join(l for l in tail if "offload" in l or "model buffer" in l or "CPU_Mapped" in l or "KV" in l)[-3000:])
+    _bench_and_hold(proc, t0, load_s, n_cpu_moe, hold_seconds)
+
+
+def _start(n_cpu_moe, ctx):
     cmd = [
         "/app/llama-server", "-m", f"{MODEL_DIR}/{PREFIX}-00001-of-00006.gguf",
         "--jinja", "-ngl", "99", "--n-cpu-moe", str(n_cpu_moe), "-c", str(ctx), "--parallel", "1",
-        "--host", "0.0.0.0", "--port", "8080", "--no-webui", "-fa", "on",
+        "--host", "0.0.0.0", "--port", "8080", "--no-webui",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     tail = []
@@ -80,29 +100,34 @@ def serve(n_cpu_moe: int = 14, ctx: int = 8192, hold_seconds: int = 420):
     def pump():
         for line in proc.stdout:  # model-load messages only (no prompts are logged at default verbosity)
             tail.append(line.rstrip())
-            del tail[:-60]
+            del tail[:-200]
 
     threading.Thread(target=pump, daemon=True).start()
+    return proc, tail
+
+
+def _wait_ready(proc, tail, t0):
     while True:
         if proc.poll() is not None:
-            print("\n".join(tail))
-            raise RuntimeError("llama-server exited")
+            return False
         try:
             with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=5) as r:
                 if r.status == 200:
-                    break
+                    return True
         except Exception:
             pass
-        if time.time() - t0 > 10 * 60:
-            print("\n".join(tail))
+        if time.time() - t0 > 7 * 60:
+            print("\n".join(tail[-30:]))
             raise RuntimeError("load timeout")
-        time.sleep(3)
-    load_s = round(time.time() - t0)
-    print(f"loaded in {load_s}s")
-    print("\n".join(l for l in tail if "offload" in l or "CUDA0 model buffer" in l or "CPU_Mapped" in l))
+        time.sleep(2)
+
+
+def _bench_and_hold(proc, t0, load_s, n_cpu_moe, hold_seconds):
 
     results = []
     for p in PROMPTS:
+        if time.time() - t0 > 7.5 * 60:
+            break
         r = _post("http://127.0.0.1:8080/v1/chat/completions", {
             "messages": [{"role": "user", "content": p}], "max_tokens": 256, "temperature": 0.6,
             "chat_template_kwargs": {"thinking": False, "enable_thinking": False},
@@ -114,7 +139,7 @@ def serve(n_cpu_moe: int = 14, ctx: int = 8192, hold_seconds: int = 420):
             "gen_tokens": t.get("predicted_n"),
         })
         print(json.dumps(results[-1], ensure_ascii=False))
-    state["direct"] = {"load_s": load_s, "results": results}
+    state["direct"] = {"load_s": load_s, "n_cpu_moe": n_cpu_moe, "results": results}
 
     # expose llama-server to the NeuroMesh worker CLI (runs on the developer machine) for the end-to-end check
     with modal.forward(8080) as tunnel:
@@ -122,6 +147,8 @@ def serve(n_cpu_moe: int = 14, ctx: int = 8192, hold_seconds: int = 420):
         state["done"] = False
         print("tunnel", tunnel.url)
         end = time.time() + hold_seconds
+        # never past the function timeout (11 min) minus a margin
+        end = min(end, t0 + 10 * 60)
         while time.time() < end and not state.get("done", False):
             time.sleep(2)
     state["tunnel"] = None
