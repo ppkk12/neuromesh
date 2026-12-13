@@ -1,0 +1,66 @@
+# Pushing a tag v* builds the launcher as a single executable on each OS (Node SEA, cli/sea.mjs) and publishes
+# them to a GitHub Release. The pool Worker's /download/<file> redirects to these assets (RELEASE_REPO).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            file: neuromesh-win-x64.exe
+          - os: macos-14
+            file: neuromesh-darwin-arm64
+          - os: macos-15-intel
+            file: neuromesh-darwin-x64
+          - os: ubuntu-latest
+            file: neuromesh-linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: node cli/build.mjs
+      - run: node cli/sea.mjs
+      - name: smoke test
+        shell: bash
+        run: |
+          test "$(./dist/sea/${{ matrix.file }} version)" = "$(node -p "require('./package.json').version")"
+          ./dist/sea/${{ matrix.file }} help | head -n 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: dist/sea/${{ matrix.file }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: checksums
+        run: cd assets && sha256sum neuromesh-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: assets/*
+          generate_release_notes: true

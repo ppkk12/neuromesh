@@ -8,7 +8,7 @@ import { PoolClient, PoolError, poolWsUrl } from '../pool/client.js';
 import { formatLinkCode, linkCodeFromHash, normalizeLinkCode } from '../pool/linkcode.js';
 import { type ChatMessage, type CreditInfo, CREDIT_TOKEN_RE, newCreditToken } from '../pool/protocol.js';
 import { cardSystemPrompt, macros, parseCharCard } from './charcard.js';
-import { type Os, commandsFor, detectOs } from './commands.js';
+import { type Os, commandsFor, detectOs, launcherAssets, oneLiner } from './commands.js';
 import { renderMarkdown } from './markdown.js';
 import { renderQr } from './qr.js';
 import {
@@ -712,18 +712,78 @@ function renderContributeStats(): void {
   }
 }
 
+const OS_NAMES: Record<Os, string> = { windows: 'Windows', mac: 'macOS', linux: 'Linux' };
+
+function osTabs(onChange: () => void): HTMLElement {
+  const tabs = el('div', 'os-tabs');
+  for (const os of ['windows', 'mac', 'linux'] as Os[]) {
+    const b = el('button', 'seg-btn', OS_NAMES[os]);
+    b.type = 'button';
+    b.setAttribute('aria-selected', String(state.os === os));
+    b.onclick = () => {
+      state.os = os;
+      onChange();
+    };
+    tabs.append(b);
+  }
+  return tabs;
+}
+
 function renderContribute(): void {
   const wrap = $('contribute');
   wrap.replaceChildren();
+
+  // 1. one click: the launcher does pairing, hardware check, llama.cpp + model download and idle lending
+  const start = el('section', 'card start-hero');
+  const startBody = el('div', 'start-hero');
+  const drawStart = () => {
+    const assets = launcherAssets(state.os);
+    const btns = el('div', 'start-buttons');
+    assets.forEach((a, i) => {
+      const link = el('a', `btn ${i === 0 ? 'btn-primary' : 'btn-secondary'} btn-hero`, i === 0 ? `ワンクリックで始める（${a.label} 版ランチャー）` : `${a.label} 版`);
+      link.href = `/download/${a.file}`;
+      link.setAttribute('download', a.file);
+      btns.append(link);
+    });
+    const steps = el('ol', 'start-steps');
+    const step = (t: string, d: string) => {
+      const li = el('li');
+      li.append(el('strong', '', t), document.createTextNode(d));
+      steps.append(li);
+    };
+    step('ランチャーを起動', 'GPU・メモリ・ディスクを自動診断し、最適なモードを提案します。');
+    step('ブラウザで「承認」', '開いたページのボタンを押すだけで、この PC があなたのクレジットに紐づきます。');
+    step('寝ている間に自動で稼ぐ', 'llama.cpp とモデルを自動取得。操作していない間だけ貸し、触れば即停止します。');
+    const one = el('div');
+    one.style.display = 'grid';
+    one.style.gap = '8px';
+    one.append(
+      el('h3', '', '警告なしで今すぐ起動（1 行コピペ）'),
+      el('p', 'field-hint', state.os === 'windows' ? 'PowerShell に貼り付けて Enter。ダウンロード警告なしで、ランチャーを入れて起動します。' : 'ターミナルに貼り付けて Enter。ランチャーを入れて起動します。'),
+      cmdBox(oneLiner(state.os, location.origin)),
+    );
+    startBody.replaceChildren(
+      osTabs(drawStart),
+      el('h2', '', `${OS_NAMES[state.os]} で GPU を貸してクレジットを貯める`),
+      el('p', 'field-hint', 'トークンのコピペもコマンドの知識も要りません。ローカルのダッシュボード（http://127.0.0.1:11435/ui）で、貸出 ON / OFF・スケジュール・スマホ同期・SillyTavern / Claude Code 連携までクリックで操作できます。'),
+      btns, steps, one,
+    );
+  };
+  drawStart();
+  start.append(startBody);
+
+  // 2. pool status (zero-worker notice)
   const status = el('section', 'card');
   status.append(el('h2', '', `${MODEL_LABEL} プール`));
   statsBox = el('div');
   status.append(statsBox);
   renderContributeStats();
 
-  const tok = el('section', 'card');
-  tok.append(el('h2', '', 'あなたのクレジットトークン'));
-  tok.append(el('p', '', 'ワーカーはこのトークンでクレジットを貯めます（貸出時間 × 提供メモリ + 処理トークン数、サーバー側で計算）。下のコマンドに埋め込み済みです。他人に見せないでください。'));
+  // 3. manual setup for experts (token, llama-server, RPC)
+  const adv = el('section', 'card');
+  const det = el('details', 'advanced');
+  det.append(el('summary', '', '上級者向け: 手動セットアップ（既存の llama-server・RPC・トークン）'));
+  det.append(el('p', '', 'ワーカーはこのトークンでクレジットを貯めます（貸出時間 × 提供メモリ + 処理トークン数、サーバー側で計算）。下のコマンドに埋め込み済みです。他人に見せないでください。'));
   const row = el('div', 'token-row');
   const code = el('code', '', `${token.slice(0, 6)}${'•'.repeat(18)}`);
   const show = el('button', 'btn btn-secondary', '表示');
@@ -735,30 +795,14 @@ function renderContribute(): void {
   copy.type = 'button';
   copy.onclick = () => void navigator.clipboard?.writeText(token);
   row.append(code, show, copy);
-  tok.append(row);
-
-  const steps = el('section', 'card');
-  steps.append(el('h2', '', 'ワーカーを起動する'));
-  const tabs = el('div', 'os-tabs');
   const body = el('div');
   body.style.display = 'grid';
   body.style.gap = '10px';
-  const osNames: Record<Os, string> = { windows: 'Windows', mac: 'macOS', linux: 'Linux' };
-  const draw = () => {
-    tabs.replaceChildren();
-    for (const os of ['windows', 'mac', 'linux'] as Os[]) {
-      const b = el('button', 'seg-btn', osNames[os]);
-      b.type = 'button';
-      b.setAttribute('aria-selected', String(state.os === os));
-      b.onclick = () => {
-        state.os = os;
-        draw();
-      };
-      tabs.append(b);
-    }
+  const drawAdv = () => {
     const c = commandsFor(state.os, location.origin, token);
     body.replaceChildren(
-      el('p', '', '前提: Node.js 22 以上と mainline llama.cpp（b12017 以降。llama-server / rpc-server を含む公式リリース）。'),
+      osTabs(() => { drawAdv(); drawStart(); }),
+      el('p', '', '前提: Node.js 22 以上と mainline llama.cpp（b12017 以降）。'),
       el('h3', '', '1. ワーカー CLI（単一ファイル・依存なし）'), cmdBox(c.download),
       el('h3', '', '2. モデル（推奨: Abiray GSQ-RCO IQ2_XXS、本体 138.6 GB + Engram 110.6 GB を shard 6 としてリンク）'), cmdBox(c.model),
       el('h3', '', '3. 起動（llama-server を自動起動して接続）'), cmdBox(c.start),
@@ -770,13 +814,80 @@ function renderContribute(): void {
       el('p', '', 'OpenAI 互換: Base URL http://127.0.0.1:11435/v1 · モデル deepseek-v4.1-flash-uncensored。Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:11435'),
     );
   };
-  draw();
-  steps.append(tabs, body);
+  drawAdv();
+  det.append(row, body);
+  adv.append(det);
 
   const priv = el('section', 'card');
   priv.append(el('h2', '', 'プライバシー'));
-  priv.append(el('p', '', '通信はすべて Cloudflare（Durable Object）経由の WSS 中継で、利用者とワーカーは互いの IP アドレスを知りません。サーバーはプロンプトと出力を保存・ログ出力しません（実行中のメモリ上のみ）。ワーカー CLI も既定でプロンプト・出力を表示・保存しません。ただしワーカーの PC 上ではプロンプトが処理されるため、機密情報は送らないでください。'));
-  wrap.append(status, tok, steps, priv);
+  priv.append(el('p', '', '通信はすべて Cloudflare（Durable Object）経由の WSS 中継で、利用者とワーカーは互いの IP アドレスを知りません。サーバーはプロンプトと出力を保存・ログ出力しません（実行中のメモリ上のみ）。ランチャーとワーカーも既定でプロンプト・出力を表示・保存しません。ただしワーカーの PC 上ではプロンプトが処理されるため、機密情報は送らないでください。'));
+  wrap.append(start, status, adv, priv);
+}
+
+// ---- device pairing (the launcher opened /?pair=<code>) ------------------------------------------------------------
+async function pairFromQuery(): Promise<void> {
+  const q = new URLSearchParams(location.search);
+  const raw = q.get('pair');
+  if (!raw) return;
+  q.delete('pair');
+  history.replaceState(null, '', location.pathname + (q.toString() ? `?${q}` : '') + location.hash);
+  const code = normalizeLinkCode(raw);
+  const dlg = $<HTMLDialogElement>('pair');
+  const msg = $('pair-msg');
+  const approve = $<HTMLButtonElement>('pair-approve');
+  $('pair-code').textContent = code ? formatLinkCode(code) : raw.slice(0, 12);
+  $('pair-actions').hidden = false;
+  $('pair-done').hidden = true;
+  $('pair-text').hidden = false;
+  msg.textContent = '';
+  let timer: ReturnType<typeof setInterval> | undefined;
+  dlg.addEventListener('close', () => clearInterval(timer), { once: true });
+  dlg.showModal();
+  const fail = (t: string) => {
+    msg.textContent = t;
+    approve.disabled = true;
+  };
+  if (!code) return fail('ペアリングコードの形式が正しくありません。ランチャーの画面から開き直してください。');
+  approve.disabled = true;
+  $('pair-device').textContent = '確認中…';
+  try {
+    const r = await fetch(`/api/pair/info?code=${encodeURIComponent(code)}`);
+    if (!r.ok) return fail('このペアリングコードは期限切れか無効です。ランチャーの「新しいコード」から開き直してください。');
+    const info = (await r.json()) as { device: string; expiresAt: number; approved: boolean };
+    $('pair-device').textContent = info.device;
+    const tickExp = () => {
+      const left = Math.max(0, Math.round((info.expiresAt - Date.now()) / 1000));
+      $('pair-exp').textContent = left > 0 ? `あと ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} 有効` : '期限切れ';
+      if (left === 0) fail('期限が切れました。ランチャーの「新しいコード」から開き直してください。');
+    };
+    tickExp();
+    timer = setInterval(tickExp, 1000);
+    approve.disabled = false;
+  } catch {
+    return fail('プールに接続できません。');
+  }
+  approve.onclick = async () => {
+    approve.disabled = true;
+    msg.textContent = '紐づけています…';
+    try {
+      const r = await fetch('/api/pair/approve', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ code }) });
+      if (!r.ok) {
+        const e = (await r.json().catch(() => null)) as { error?: { message?: string } } | null;
+        msg.textContent = r.status === 429 ? '試行が多すぎます。1 分待ってからやり直してください。' : r.status === 404 ? '期限切れか無効なコードです。' : (e?.error?.message ?? '紐づけに失敗しました。');
+        approve.disabled = r.status === 404;
+        return;
+      }
+      clearInterval(timer);
+      msg.textContent = '';
+      $('pair-actions').hidden = true;
+      $('pair-text').hidden = true;
+      $('pair-done').hidden = false;
+      void refreshCredit();
+    } catch {
+      msg.textContent = 'プールに接続できません。';
+      approve.disabled = false;
+    }
+  };
 }
 
 // ---- shell ---------------------------------------------------------------------------------------------------------
@@ -853,6 +964,7 @@ async function boot(): Promise<void> {
   setInterval(() => void refreshStats(), 8000);
   void refreshCredit();
   pool.connect().catch(() => setStatus('プールに接続できません（再送信で再接続します）'));
+  await pairFromQuery();
   await linkFromHash();
   window.addEventListener('hashchange', () => void linkFromHash());
 }

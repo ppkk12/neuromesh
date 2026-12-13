@@ -18,7 +18,7 @@ if (!existsSync(path.join(root, 'dist/web/index.html'))) {
   console.error('dist/web is missing: run `npm run build` first');
   process.exit(1);
 }
-const vars = { TEST_MODE: '1', HB_TIMEOUT_MS: '3000', STALL_MS: '8000', FREE_BURST: '3', FREE_PER_MIN: '1', FREE_IP_BURST: '1000', FREE_IP_PER_MIN: '1000', LINK_TTL_MS: '4000' };
+const vars = { TEST_MODE: '1', HB_TIMEOUT_MS: '3000', STALL_MS: '8000', FREE_BURST: '3', FREE_PER_MIN: '1', FREE_IP_BURST: '1000', FREE_IP_PER_MIN: '1000', LINK_TTL_MS: '4000', PAIR_TTL_MS: '4000', RELEASE_REPO: '' };
 const wrangler = spawn(
   process.execPath,
   [path.join(root, 'node_modules/wrangler/bin/wrangler.js'), 'dev', '-c', 'worker/wrangler.toml', '--local', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', path.join(tmp, 'state'),

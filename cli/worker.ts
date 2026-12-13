@@ -22,15 +22,27 @@ export interface WorkerOptions {
   log(s: string): void;
 }
 
+export interface WorkerStats {
+  jobs: number;
+  tokens: number;
+  balance: number;
+  connected: boolean;
+  /** jobs running right now */
+  active: number;
+  /** generation speed of the last job */
+  lastTps: number;
+  workerId: string;
+}
+
 export interface WorkerHandle {
   stop(): void;
-  readonly stats: { jobs: number; tokens: number; balance: number; connected: boolean };
+  readonly stats: WorkerStats;
   /** resolves after the first successful registration */
   registered: Promise<string>;
 }
 
 export function runWorker(o: WorkerOptions): WorkerHandle {
-  const stats = { jobs: 0, tokens: 0, balance: 0, connected: false };
+  const stats: WorkerStats = { jobs: 0, tokens: 0, balance: 0, connected: false, active: 0, lastTps: 0, workerId: '' };
   let stopped = false;
   let ws: WebSocket | null = null;
   let backoff = 1000;
@@ -46,6 +58,7 @@ export function runWorker(o: WorkerOptions): WorkerHandle {
   async function job(j: JobForWorker): Promise<void> {
     const ac = new AbortController();
     running.set(j.id, ac);
+    stats.active = running.size;
     const t0 = Date.now();
     let n = 0;
     try {
@@ -59,6 +72,7 @@ export function runWorker(o: WorkerOptions): WorkerHandle {
       stats.jobs++;
       stats.tokens += r.usage.completion_tokens ?? n;
       const tps = r.genTps ?? (n / Math.max(0.001, (Date.now() - t0) / 1000));
+      stats.lastTps = Math.round(tps * 10) / 10;
       o.log(`job done · ${r.usage.completion_tokens ?? n} tokens · ${tps.toFixed(1)} tok/s · total ${stats.jobs} jobs`);
     } catch (e) {
       const code = e instanceof LlamaError ? e.code : 'worker_error';
@@ -68,6 +82,7 @@ export function runWorker(o: WorkerOptions): WorkerHandle {
       }
     } finally {
       running.delete(j.id);
+      stats.active = running.size;
     }
   }
 
@@ -104,6 +119,7 @@ export function runWorker(o: WorkerOptions): WorkerHandle {
           backoff = 1000;
           stats.connected = true;
           stats.balance = m.credit.balance;
+          stats.workerId = m.workerId;
           o.log(`registered as ${m.workerId} · ${spec.model} · ctx ${spec.ctx} × ${spec.slots} slot(s) · ${o.vramGiB} GiB VRAM + ${o.ramGiB} GiB RAM · credit ${m.credit.balance.toFixed(2)}`);
           resolveReg(m.workerId);
           if (hbTimer) clearInterval(hbTimer);
@@ -131,6 +147,7 @@ export function runWorker(o: WorkerOptions): WorkerHandle {
       hbTimer = null;
       for (const ac of running.values()) ac.abort();
       running.clear();
+      stats.active = 0;
       if (ws === sock) ws = null;
       if (!stopped) {
         const wait = backoffNext();

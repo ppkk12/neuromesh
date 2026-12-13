@@ -23,6 +23,19 @@ export interface ServeOptions {
   /** when set, requests must carry it (Authorization: Bearer / x-api-key) */
   apiKey?: string;
   log(s: string): void;
+  /** extra routes served first (the launcher's local dashboard); return true when handled */
+  extra?(req: http.IncomingMessage, res: http.ServerResponse, url: URL): boolean | Promise<boolean>;
+  /** do not connect to the pool before the first request */
+  lazy?: boolean;
+}
+
+export interface ServeHandle {
+  server: http.Server;
+  /** switch to another credit token (device pairing): reconnects with it */
+  setToken(token: string): void;
+  /** pool connection state, for the dashboard */
+  pool(): { connected: boolean; balance: number | null; priority: boolean };
+  close(): void;
 }
 
 const HTTP_STATUS: Record<string, number> = {
@@ -30,8 +43,11 @@ const HTTP_STATUS: Record<string, number> = {
   queue_full: 503, queue_timeout: 504, worker_lost: 502, disconnected: 502, connect_failed: 502, connect_timeout: 504,
 };
 
-export function startServe(o: ServeOptions): Promise<http.Server> {
-  const pool = new PoolClient({ url: o.server, token: o.token, client: 'api' });
+export function startServe(o: ServeOptions): Promise<ServeHandle> {
+  let connected = false;
+  const mkPool = (token: string) =>
+    new PoolClient({ url: o.server, token, client: 'api', onState: (s) => (connected = s === 'open') });
+  let pool = mkPool(o.token);
   const server = http.createServer((req, res) => {
     handle(req, res).catch(() => {
       if (!res.headersSent) sendJson(res, 500, { error: { message: 'internal error', type: 'server_error' } });
@@ -42,6 +58,7 @@ export function startServe(o: ServeOptions): Promise<http.Server> {
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://local');
     const p = url.pathname.replace(/\/+$/, '') || '/';
+    if (o.extra && (await o.extra(req, res, url))) return;
     // browsers (SillyTavern runs in one) need CORS for a local API
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta');
@@ -224,13 +241,29 @@ export function startServe(o: ServeOptions): Promise<http.Server> {
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(o.port, o.host, () => {
-      o.log(`OpenAI-compatible API on http://${o.host}:${o.port}/v1 (model "${MODEL_ID}") · Anthropic /v1/messages too`);
+    const connect = () =>
       pool.connect().then(
         () => o.log(`connected to the pool · credit ${pool.credit?.balance.toFixed(2)} (${pool.credit?.priority ? 'priority lane' : 'free lane'})`),
         (e: unknown) => o.log(`pool not reachable yet (${e instanceof PoolError ? e.code : 'error'}); requests will retry`),
       );
-      resolve(server);
+    server.listen(o.port, o.host, () => {
+      server.removeListener('error', reject);
+      o.log(`OpenAI-compatible API on http://${o.host}:${o.port}/v1 (model "${MODEL_ID}") · Anthropic /v1/messages too`);
+      if (!o.lazy) void connect();
+      resolve({
+        server,
+        setToken(token: string) {
+          pool.close();
+          connected = false;
+          pool = mkPool(token);
+          void connect();
+        },
+        pool: () => ({ connected: connected && pool.credit !== null, balance: pool.credit?.balance ?? null, priority: pool.credit?.priority ?? false }),
+        close() {
+          pool.close();
+          server.close();
+        },
+      });
     });
   });
 }

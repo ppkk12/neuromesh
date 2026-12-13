@@ -49,6 +49,25 @@ export function commandsFor(os: Os, origin: string, token: string): Commands {
   };
 }
 
+/** one-line installers (served by the Worker with its origin filled in): no download warning, nothing to unzip */
+export function oneLiner(os: Os, origin: string): string {
+  const base = origin.replace(/\/+$/, '');
+  return os === 'windows' ? `irm ${base}/install.ps1 | iex` : `curl -fsSL ${base}/install.sh | sh`;
+}
+
+export interface LauncherAsset {
+  label: string;
+  /** file name on GitHub Releases (built by .github/workflows/release.yml) */
+  file: string;
+}
+
+/** launcher downloads for an OS, most likely first (browsers do not reveal Apple Silicon vs Intel reliably) */
+export function launcherAssets(os: Os): LauncherAsset[] {
+  if (os === 'windows') return [{ label: 'Windows (x64)', file: 'neuromesh-win-x64.exe' }];
+  if (os === 'mac') return [{ label: 'macOS (Apple Silicon)', file: 'neuromesh-darwin-arm64' }, { label: 'macOS (Intel)', file: 'neuromesh-darwin-x64' }];
+  return [{ label: 'Linux (x64)', file: 'neuromesh-linux-x64' }];
+}
+
 export function detectOs(ua: string): Os {
   if (/Windows/i.test(ua)) return 'windows';
   if (/Mac OS X|Macintosh/i.test(ua) && !/iPhone|iPad/i.test(ua)) return 'mac';

@@ -1,6 +1,6 @@
 {
   "name": "neuromesh",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Free distributed pool for DeepSeek-V4.1-Flash-1017 Uncensored: native llama.cpp workers, Cloudflare Durable Objects WSS relay, web chat UI",
   "license": "MIT",
   "type": "module",
@@ -14,6 +14,7 @@
   "scripts": {
     "build": "npm run typecheck && vite build && node cli/build.mjs",
     "build:cli": "node cli/build.mjs",
+    "build:exe": "node cli/sea.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:worker": "tsc --noEmit -p worker/tsconfig.json",
     "test": "vitest run tests/unit",
@@ -29,7 +30,9 @@
     "@cloudflare/workers-types": "^5.20261209.1",
     "@types/node": "^26.6.12",
     "@types/qrcode": "^1.5.6",
+    "esbuild": "^0.28.2",
     "playwright-core": "^1.65.2",
+    "postject": "^1.0.0-alpha.6",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vite": "^6.4.6",

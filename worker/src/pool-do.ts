@@ -4,7 +4,9 @@
  *
  * State and privacy:
  *  - storage holds ONLY: `a:<account>` balances, `t:<sha256(token)>` -> account (linked devices), `l:<code>` link
- *    codes (account id + expiry, deleted on use / expiry). Never a prompt, an output or a raw token.
+ *    codes (account id + expiry, deleted on use / expiry) and `p:<code>` device pairings (hash of the launcher's
+ *    poll secret, a short device label, expiry, the approving account; deleted on pickup / expiry). Never a prompt,
+ *    an output or a raw token: a paired launcher's token is minted at pickup and only its hash is stored.
  *  - queued and running jobs live in memory; the text streamed so far is kept in memory while the job runs (needed
  *    to resume on another worker) and dropped when it ends.
  *  - socket attachments (survive hibernation) hold kind, account id, token hash and the worker spec.
@@ -42,6 +44,7 @@ import {
   estimateTokens,
   isObj,
   promptTokensEstimate,
+  newCreditToken,
   randomId,
 } from '../../src/pool/protocol.js';
 import { Scheduler, takeToken } from '../../src/pool/scheduler.js';
@@ -105,8 +108,34 @@ interface LinkRecord {
   exp: number;
 }
 
+/** device pairing: a launcher waits for a browser to approve it (no token is ever typed or copied) */
+interface PairRecord {
+  /** sha256 of the launcher's poll secret */
+  sh: string;
+  exp: number;
+  /** short label the launcher sent ("Windows · RTX 4090 24 GB"), shown in the approval dialog */
+  dev: string;
+  /** account that approved the pairing */
+  a?: string;
+}
+
+const PAIR_DEVICE_MAX = 80;
+
 const enc = new TextEncoder();
 const bytesOf = (s: string): number => enc.encode(s).length;
+/** a request body read once (JSON or null) */
+const bodyCache = new WeakMap<Request, unknown>();
+async function bodyOf(req: Request): Promise<unknown> {
+  if (bodyCache.has(req)) return bodyCache.get(req);
+  let v: unknown = null;
+  try {
+    v = await req.json();
+  } catch {
+    v = null;
+  }
+  bodyCache.set(req, v);
+  return v;
+}
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
 const err = (code: string, message: string, status: number): Response => json({ error: { code, message } }, status);
 
@@ -123,6 +152,7 @@ export class PoolDO extends DurableObject<Env> {
   private readonly freeIpBurst: number;
   private readonly freeIpPerMin: number;
   private readonly linkTtl: number;
+  private readonly pairTtl: number;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -134,6 +164,7 @@ export class PoolDO extends DurableObject<Env> {
     this.freeIpBurst = n(env.FREE_IP_BURST, this.freeBurst * 2);
     this.freeIpPerMin = n(env.FREE_IP_PER_MIN, this.freePerMin * 2);
     this.linkTtl = n(env.LINK_TTL_MS, LIMITS.linkTtlMs);
+    this.pairTtl = n(env.PAIR_TTL_MS, LIMITS.pairTtlMs);
     // rebuild connections after a hibernation wake-up
     for (const ws of ctx.getWebSockets()) {
       const a = ws.deserializeAttachment() as Attachment | null;
@@ -189,6 +220,7 @@ export class PoolDO extends DurableObject<Env> {
     }
     if (p === '/api/pool' && req.method === 'GET') return json(this.stats());
     if (p.startsWith('/api/__test/')) return this.testApi(req, p);
+    if (p === '/api/pair/start' || p === '/api/pair/poll' || p === '/api/pair/info') return this.pairApi(req, p, ip);
 
     const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
     if (!token || !CREDIT_TOKEN_RE.test(token)) return err('bad_token', 'Authorization: Bearer <credit token> required', 401);
@@ -240,10 +272,82 @@ export class PoolDO extends DurableObject<Env> {
       }
       return json({ ok: true, ...(await this.creditOf(rec.a)) });
     }
+    if (p === '/api/pair/approve' && req.method === 'POST') {
+      // brute-force guard, like link codes: 31^8 codes, 5 tries per minute per address
+      if (!this.bucket(`approve:${ip}`, 5, 5)) return err('rate_limited', 'too many attempts, wait a minute', 429);
+      const ab = await bodyOf(req);
+      const code = normalizeLinkCode(isObj(ab) ? ab.code : null);
+      if (!code) return err('invalid_code', 'code must be 8 characters (XXXX-XXXX)', 400);
+      const rec = await this.ctx.storage.get<PairRecord>(`p:${code}`);
+      if (!rec || rec.exp < now) return err('invalid_code', 'pairing code is unknown or expired', 404);
+      if (rec.a && rec.a !== acct) return err('already_approved', 'this pairing was approved by another account', 409);
+      rec.a = acct;
+      await this.ctx.storage.put(`p:${code}`, rec);
+      return json({ ok: true, device: rec.dev, ...(await this.creditOf(acct)) });
+    }
     if (p === '/api/link/unlink' && req.method === 'POST') {
       await this.ctx.storage.delete(`t:${th}`);
       await this.rebind(th, th);
       return json({ ok: true, ...(await this.creditOf(th)) });
+    }
+    return err('not_found', 'unknown endpoint', 404);
+  }
+
+  /**
+   * Device pairing without Bearer auth (the launcher has no token yet):
+   *   start {device}         -> {code, secret, expiresAt}: the launcher opens <origin>/?pair=<code>
+   *   info  ?code=            -> {device, expiresAt, approved} for the browser's approval dialog
+   *   poll  {code, secret[, token]} -> pending | approved + a freshly minted token bound to the approving account
+   *         (an older launcher token's own balance moves to that account)
+   */
+  private async pairApi(req: Request, p: string, ip: string): Promise<Response> {
+    const now = Date.now();
+    if (p === '/api/pair/info' && req.method === 'GET') {
+      if (!this.bucket(`pairinfo:${ip}`, 20, 20)) return err('rate_limited', 'too many requests, wait a minute', 429);
+      const code = normalizeLinkCode(new URL(req.url).searchParams.get('code'));
+      const rec = code ? await this.ctx.storage.get<PairRecord>(`p:${code}`) : undefined;
+      if (!code || !rec || rec.exp < now) return err('invalid_code', 'pairing code is unknown or expired', 404);
+      return json({ code: formatLinkCode(code), device: rec.dev, expiresAt: rec.exp, approved: rec.a !== undefined });
+    }
+    if (req.method !== 'POST') return err('not_found', 'unknown endpoint', 404);
+    const body = await bodyOf(req);
+    const b = isObj(body) ? body : {};
+    if (p === '/api/pair/start') {
+      if (!this.bucket(`pair:${ip}`, 10, 10)) return err('rate_limited', 'too many pairing codes, wait a minute', 429);
+      const dev = typeof b.device === 'string' ? b.device.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, PAIR_DEVICE_MAX) : '';
+      let code = newLinkCode();
+      for (let i = 0; i < 4 && ((await this.ctx.storage.get(`p:${code}`)) || (await this.ctx.storage.get(`l:${code}`))); i++) code = newLinkCode();
+      const secret = randomId(32);
+      const exp = now + this.pairTtl;
+      await this.ctx.storage.put<PairRecord>(`p:${code}`, { sh: await sha256Hex(secret), exp, dev: dev || 'PC' });
+      this.ensureAlarm();
+      return json({ code: formatLinkCode(code), secret, expiresAt: exp, ttlMs: this.pairTtl });
+    }
+    if (p === '/api/pair/poll') {
+      if (!this.bucket(`pairpoll:${ip}`, 60, 120)) return err('rate_limited', 'polling too fast', 429);
+      const code = normalizeLinkCode(b.code);
+      const rec = code ? await this.ctx.storage.get<PairRecord>(`p:${code}`) : undefined;
+      if (!code || !rec || rec.exp < now || typeof b.secret !== 'string' || (await sha256Hex(b.secret)) !== rec.sh) {
+        return err('invalid_code', 'pairing code is unknown or expired', 404);
+      }
+      if (!rec.a) return json({ status: 'pending', expiresAt: rec.exp });
+      await this.ctx.storage.delete(`p:${code}`);
+      const token = newCreditToken();
+      const th = await sha256Hex(token);
+      await this.ctx.storage.put(`t:${th}`, rec.a);
+      // the launcher's earlier token (credits earned before pairing) joins the account too
+      if (typeof b.token === 'string' && CREDIT_TOKEN_RE.test(b.token)) {
+        const oth = await sha256Hex(b.token);
+        if ((await this.accountOf(oth)) === oth && oth !== rec.a) {
+          const own = await this.ctx.storage.get<CreditAccount>(`a:${oth}`);
+          const bal = balanceOf(own, now);
+          if (own) await this.ctx.storage.delete(`a:${oth}`);
+          if (bal > 0) await this.credit(rec.a, { op: 'merge', balance: bal });
+          await this.ctx.storage.put(`t:${oth}`, rec.a);
+          await this.rebind(oth, rec.a);
+        }
+      }
+      return json({ status: 'approved', token, ...(await this.creditOf(rec.a)) });
     }
     return err('not_found', 'unknown endpoint', 404);
   }
@@ -748,10 +852,11 @@ export class PoolDO extends DurableObject<Env> {
       this.send(j.client, { t: 'error', id: j.cid, code: 'queue_timeout', message: 'no worker became free in time' });
     }
     const links = await this.ctx.storage.list<LinkRecord>({ prefix: 'l:' });
-    const expired = [...links].filter(([, r]) => r.exp < now).map(([k]) => k);
+    const pairs = await this.ctx.storage.list<PairRecord>({ prefix: 'p:' });
+    const expired = [...links, ...pairs].filter(([, r]) => r.exp < now).map(([k]) => k);
     if (expired.length) await this.ctx.storage.delete(expired);
     this.pump();
     this.broadcastQueue();
-    if (this.workers().length > 0 || this.jobs.size > 0 || links.size > expired.length) this.ensureAlarm();
+    if (this.workers().length > 0 || this.jobs.size > 0 || links.size + pairs.size > expired.length) this.ensureAlarm();
   }
 }

@@ -12,7 +12,7 @@ enabled = false
 directory = "../dist/web"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/ws/*"]
+run_worker_first = ["/api/*", "/ws/*", "/install.ps1", "/install.sh", "/download/*"]
 
 [[durable_objects.bindings]]
 name = "POOL"
@@ -22,6 +22,10 @@ class_name = "PoolDO"
 tag = "v1"
 new_sqlite_classes = ["PoolDO"]
 
-# [vars]  (defaults are in src/pool/constants.ts; TEST_MODE must stay unset in production)
+[vars]
+# GitHub repository whose Releases carry the launcher binaries (.github/workflows/release.yml on a v* tag)
+RELEASE_REPO = "ppkk12/x"
+
+# more vars (defaults are in src/pool/constants.ts; TEST_MODE must stay unset in production)
 # FREE_BURST = "5"       # free-lane jobs per account (burst)
 # FREE_PER_MIN = "1"     # free-lane refill per minute

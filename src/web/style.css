@@ -210,3 +210,26 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .grid2 { grid-template-columns: 1fr; }
   .hero { padding-top: 3vh; }
 }
+
+/* ---- device pairing */
+.pair-sheet { width: min(460px, calc(100vw - 20px)); }
+.pair-device { display: flex; gap: 14px; align-items: center; padding: 14px; border-radius: 12px; background: var(--fill-2); }
+.pair-icon { width: 40px; height: 40px; flex: none; color: var(--accent); }
+.pair-name { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+.pair-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.pair-actions .btn { padding: 9px 16px; font-size: 14px; }
+.pair-done { display: flex; gap: 12px; align-items: center; }
+.pair-done svg { width: 40px; height: 40px; flex: none; }
+
+/* ---- contribute: one-click start */
+.start-hero { display: grid; gap: 14px; }
+.start-hero h2 { font-size: 20px; letter-spacing: -0.01em; }
+.start-buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+.btn-hero { padding: 12px 20px; font-size: 15px; border-radius: 12px; }
+.start-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 0; list-style: none; counter-reset: st; }
+.start-steps li { background: var(--fill-2); border-radius: 12px; padding: 10px 12px 10px 40px; position: relative; font-size: 13px; color: var(--text-2); counter-increment: st; }
+.start-steps li::before { content: counter(st); position: absolute; left: 12px; top: 10px; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+.start-steps strong { display: block; color: var(--text); font-weight: 600; }
+.advanced > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+.advanced[open] > summary { margin-bottom: 10px; }
+@media (max-width: 760px) { .start-steps { grid-template-columns: 1fr; } }

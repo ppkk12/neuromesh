@@ -15,7 +15,8 @@ await build({
   format: 'esm',
   target: 'node22',
   legalComments: 'none',
-  banner: { js: '#!/usr/bin/env node' },
+  // CommonJS dependencies (qrcode) call require() for Node built-ins: give the ESM bundle a real one
+  banner: { js: "#!/usr/bin/env node\nimport { createRequire as __nmCreateRequire } from 'node:module';\nconst require = __nmCreateRequire(import.meta.url);" },
   logLevel: 'warning',
 });
 if (existsSync(path.join(root, 'dist/web'))) {

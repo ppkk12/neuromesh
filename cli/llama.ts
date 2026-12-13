@@ -168,7 +168,10 @@ export interface SpawnOptions {
   port: number;
   ctx: number;
   slots: number;
-  ngl: number;
+  /** GPU layers; unset = let llama.cpp decide (with fit) */
+  ngl?: number;
+  /** --fit on: llama.cpp sizes unset offload arguments to the device memory */
+  fit?: boolean;
   rpcPeers: string[];
   nCpuMoe?: number;
   extra: string[];
@@ -178,9 +181,11 @@ export interface SpawnOptions {
 
 export function llamaArgs(o: SpawnOptions): string[] {
   const a = [
-    '-m', o.model, '--jinja', '-ngl', String(o.ngl), '-c', String(o.ctx * o.slots), '--parallel', String(o.slots),
+    '-m', o.model, '--jinja', '-c', String(o.ctx * o.slots), '--parallel', String(o.slots),
     '--host', '127.0.0.1', '--port', String(o.port), '--no-webui',
   ];
+  if (o.ngl !== undefined) a.push('-ngl', String(o.ngl));
+  if (o.fit) a.push('--fit', 'on');
   if (o.rpcPeers.length) a.push('--rpc', o.rpcPeers.join(','));
   if (o.nCpuMoe !== undefined) a.push('--n-cpu-moe', String(o.nCpuMoe));
   return [...a, ...o.extra];

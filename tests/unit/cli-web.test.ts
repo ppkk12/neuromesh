@@ -16,7 +16,9 @@ describe('cli args', () => {
 
   it('builds llama-server arguments with RPC peers', () => {
     const a = llamaArgs({ bin: 'llama-server', model: 'm.gguf', port: 9000, ctx: 8192, slots: 2, ngl: 99, rpcPeers: ['10.0.0.2:50052', '10.0.0.3:50052'], nCpuMoe: 10, extra: ['-fa', 'on'], showLog: false });
-    expect(a.join(' ')).toBe('-m m.gguf --jinja -ngl 99 -c 16384 --parallel 2 --host 127.0.0.1 --port 9000 --no-webui --rpc 10.0.0.2:50052,10.0.0.3:50052 --n-cpu-moe 10 -fa on');
+    expect(a.join(' ')).toBe('-m m.gguf --jinja -c 16384 --parallel 2 --host 127.0.0.1 --port 9000 --no-webui -ngl 99 --rpc 10.0.0.2:50052,10.0.0.3:50052 --n-cpu-moe 10 -fa on');
+    const fit = llamaArgs({ bin: 'llama-server', model: 'm.gguf', port: 9000, ctx: 8192, slots: 1, fit: true, rpcPeers: [], extra: [], showLog: false });
+    expect(fit.join(' ')).toBe('-m m.gguf --jinja -c 8192 --parallel 1 --host 127.0.0.1 --port 9000 --no-webui --fit on');
   });
 });
 

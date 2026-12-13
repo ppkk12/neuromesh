@@ -33,9 +33,27 @@
 - クレジットカードの **PC ↔ スマホ同期**: PC でコード発行（QR 付き・5 分・1 回限り）→ スマホのカメラで QR を読むかコード入力。
   スマホの匿名トークンが PC のアカウントに紐付き、昼に PC ワーカーで稼いだクレジットを夜にスマホからそのまま使えます（PC のトークン自体は端末の外に出ません）。
 
-## GPU を貸す（ワーカー）
+## GPU を貸す（ランチャー：ワンクリック）
 
-Web UI の「GPU を貸す」に、**自分のクレジットトークンを埋め込んだ OS 別コマンド**（ワンクリックコピー）が出ます。前提は Node.js 22+ と mainline llama.cpp（b12017 以降）。
+Web UI の「GPU を貸す」で OS を自動判定し、次の 2 つを出します。
+
+- **ワンクリックで始める**: 単一実行ファイルのランチャー（`neuromesh-win-x64.exe` / `-darwin-arm64` / `-darwin-x64` / `-linux-x64`、`v*` タグで GitHub Actions がビルドして Releases に公開。Worker の `/download/<file>` がそこへ転送）
+- **警告なしで今すぐ起動（1 行コピペ）**: `irm https://<URL>/install.ps1 | iex`（Windows）/ `curl -fsSL https://<URL>/install.sh | sh`（macOS・Linux）。Node 22+ がなければ公式の portable Node を SHA-256 検証して取得し、ランチャーを起動（管理者権限不要）
+
+ランチャー（`neuromesh-worker` を引数なしで起動）がやること:
+
+1. **ローカルダッシュボード** `http://127.0.0.1:11435/ui` と API ブリッジ（OpenAI + Anthropic）を起動してブラウザで開く
+2. **Device Pairing**: `/?pair=<コード>` を開き、ブラウザで「この PC を自分のクレジットに紐づける」を 1 回押すだけで、ランチャーがそのアカウントのトークンを自動受信（コピペ不要。サーバーはトークンのハッシュだけ保存）
+3. **ハードウェア診断**: OS・GPU（NVIDIA CUDA / AMD ROCm・Vulkan / Intel / Apple Metal）・VRAM・RAM・空きディスクから「単独で稼働 / LAN 内 RPC 合体 / 使う専用（API ブリッジ）」を提案
+4. **自動取得**: 公式 llama.cpp（GitHub Releases の最新 `bNNNN` から OS・GPU に合うビルド、CUDA ランタイム込み）と GGUF（Hugging Face、HTTP Range でレジューム・並列・帯域上限 MB/s）。PC を閉じても次回は続きから
+5. **稼働モード**: スマートアイドル（既定: 無操作 5 分で貸出、操作や全画面ゲームで即停止。処理中のジョブは他のワーカーへ移って続きから生成）/ 時間帯スケジュール / 手動
+6. スマホ同期 QR、「ブラウザでチャットを開く」、SillyTavern 設定値と接続テスト、Claude Code 用コマンド
+
+アイドル検出: Windows は `GetLastInputInfo` と `SHQueryUserNotificationState`（全画面・ゲーム）、macOS は `ioreg`、Linux は `xprintidle` / GNOME Mutter。設定とトークンは `~/.neuromesh/`（`NEUROMESH_HOME` で変更可）。
+
+## GPU を貸す（手動・上級者向け）
+
+「GPU を貸す」ページの「上級者向け」に、**自分のクレジットトークンを埋め込んだ OS 別コマンド**が出ます。前提は Node.js 22+ と mainline llama.cpp（b12017 以降）。
 
 ```bash
 curl -fsSLo neuromesh-worker.mjs https://<プールの URL>/neuromesh-worker.mjs        # 単一ファイル・依存なし
@@ -49,7 +67,7 @@ node neuromesh-worker.mjs start --server https://<URL> --token <トークン> --
 | リポジトリ | サイズ | 備考 |
 |---|---|---|
 | `Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF`（既定） | 本体 138.6 GB + Engram 110.6 GB | Engram は shard 6 としてリンクし mmap でオンデマンド参照 |
-| `huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF`（UD-IQ1_S） | 本体 82.4 GB + Engram 110.6 GB | 本体が小さく、複数 PC の RPC 構成向き |
+| `huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF`（UD-IQ1_S） | 本体 122.4 GB + Engram 110.6 GB（shard 5） | 本体が小さく、複数 PC の RPC 構成向き |
 
 **複数台の PC で 1 つの DeepSeek を組む**（llama.cpp RPC・信頼できる LAN 内のみ。RPC には認証がありません）:
 
@@ -86,9 +104,10 @@ node neuromesh-worker.mjs serve --server https://<URL> --token <トークン> --
 ```bash
 npm ci
 npm run build            # 型チェック + Web UI（dist/web）+ ワーカー CLI 単一ファイル（dist/cli, dist/web にもコピー）
-npm test                 # ユニット（プロトコル・クレジット・スケジューラ・リンクコード・キャラカード・CLI・Anthropic 変換）
-npm run test:worker      # Durable Object を local workerd（wrangler dev）で: 優先キュー・クレジット・リンクコード・リキュー・ゼロログ…
-npm run test:e2e         # ワーカー CLI ⇄ workerd ⇄ ブラウザ UI（Edge/Chrome）・OpenAI/Anthropic ブリッジの全通し
+npm run build:exe        # この OS 向けの単一実行ファイル（Node SEA）→ dist/sea/neuromesh-<os>-<arch>
+npm test                 # ユニット（プロトコル・クレジット・スケジューラ・ハード診断・推奨・llama.cpp 選択・稼働ポリシー・レジューム DL…）
+npm run test:worker      # Durable Object を local workerd（wrangler dev）で: 優先キュー・クレジット・リンクコード・Device Pairing・リキュー・ゼロログ…
+npm run test:e2e         # CLI / ランチャー ⇄ workerd ⇄ ブラウザ（Edge/Chrome）: チャット・ペアリング・ダッシュボード・スマートアイドル・API ブリッジ
 npm run cf:dev           # ローカルで Worker + UI（http://127.0.0.1:8787）
 npm run deploy           # build → wrangler deploy -c worker/wrangler.toml
 ```
@@ -97,7 +116,7 @@ npm run deploy           # build → wrangler deploy -c worker/wrangler.toml
 |---|---|
 | `src/pool/` | 共有: 定数・ワイヤプロトコル・クレジット・スケジューラ・リンクコード・WSS クライアント |
 | `worker/` | Cloudflare Worker + Durable Object `PoolDO`（静的アセットも同じ Worker から配信） |
-| `cli/` | ワーカー CLI（start / serve / rpc / models） |
+| `cli/` | ランチャー（launch: ダッシュボード・ペアリング・診断・自動取得・稼働モード）とワーカー CLI（start / serve / rpc / models）、`sea.mjs`（単一実行ファイル） |
 | `src/web/` | Web UI |
 | `tests/` | unit / worker（workerd）/ e2e と llama-server 互換モック |
 | `tools/modal/` | Modal での実モデル検証スクリプト |

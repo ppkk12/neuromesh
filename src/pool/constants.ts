@@ -11,29 +11,68 @@ export const MODEL_LABEL = 'DeepSeek V4.1 Flash Uncensored';
 /** ids a worker may announce in `register` (llama-server reports the GGUF file name; the CLI normalises it) */
 export const MODEL_ALIASES: readonly string[] = [MODEL_ID, POOL_ID, 'deepseek-v4.1-flash-1017', 'deepseek-v41-flash'];
 
+export interface ModelFile {
+  /** path in the Hugging Face repo */
+  path: string;
+  bytes: number;
+  /** local file name (default: basename of path) — llama.cpp opens a split by its shard names */
+  saveAs?: string;
+}
+
 export interface RecommendedModel {
+  /** short id (launcher config, dashboard) */
+  id: string;
   repo: string;
-  /** what to pass to llama-server -m (first shard of a split) */
+  /** first shard of the split, as saved locally (what to pass to llama-server -m) */
   file: string;
+  /** backbone bytes: what has to sit in VRAM + RAM (the Engram table is mmapped and read on demand) */
+  backboneGB: number;
+  /** total download */
   sizeGB: number;
+  files: readonly ModelFile[];
   note: string;
 }
 
-/** default guidance shown by the CLI and the Contribute page */
+const AB = 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS';
+const HH = 'DeepSeek-V4.1-Flash-1017-UD-IQ1_S';
+
+/** default guidance shown by the CLI, the launcher and the Contribute page (best quality first) */
 export const RECOMMENDED_MODELS: readonly RecommendedModel[] = [
   {
+    id: 'abiray-iq2xxs',
     repo: 'Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF',
-    file: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf',
-    sizeGB: 138.6,
-    note: 'Backbone 138.6 GB (5 shards) + Engram lookup table 110.6 GB as shard 6 (mmap, read on demand). Link the Engram file as …-00006-of-00006.gguf.',
+    file: `${AB}-00001-of-00006.gguf`,
+    backboneGB: 138.6,
+    sizeGB: 249.2,
+    files: [
+      { path: `${AB}-00001-of-00006.gguf`, bytes: 5_780_704 },
+      { path: `${AB}-00002-of-00006.gguf`, bytes: 39_661_282_624 },
+      { path: `${AB}-00003-of-00006.gguf`, bytes: 39_851_072_320 },
+      { path: `${AB}-00004-of-00006.gguf`, bytes: 39_111_455_584 },
+      { path: `${AB}-00005-of-00006.gguf`, bytes: 19_951_637_632 },
+      // llama.cpp opens the Engram lookup table as shard 6 of the split
+      { path: 'DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf', bytes: 110_595_290_816, saveAs: `${AB}-00006-of-00006.gguf` },
+    ],
+    note: 'Best quality: backbone 138.6 GB (VRAM + RAM) + Engram lookup table 110.6 GB on disk (mmap, read on demand).',
   },
   {
+    id: 'huihui-ud-iq1s',
     repo: 'huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF',
-    file: 'UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf',
-    sizeGB: 82.4,
-    note: 'abliterated UD-IQ1_S: backbone 82.4 GB (4 shards) + Engram 110.6 GB as shard 5 (mmap). Smaller backbone for 2-3 PCs over llama.cpp RPC.',
+    file: `${HH}-00001-of-00005.gguf`,
+    backboneGB: 122.4,
+    sizeGB: 233.0,
+    files: [
+      { path: `UD-IQ1_S/${HH}-00001-of-00005.gguf`, bytes: 5_780_896 },
+      { path: `UD-IQ1_S/${HH}-00002-of-00005.gguf`, bytes: 49_120_285_248 },
+      { path: `UD-IQ1_S/${HH}-00003-of-00005.gguf`, bytes: 48_899_707_008 },
+      { path: `UD-IQ1_S/${HH}-00004-of-00005.gguf`, bytes: 24_358_544_704 },
+      { path: `UD-IQ1_S/${HH}-00005-of-00005.gguf`, bytes: 110_595_290_592 },
+    ],
+    note: 'Lighter abliterated UD-IQ1_S: backbone 122.4 GB + Engram 110.6 GB (shard 5, mmap). Good for 2-3 PCs over llama.cpp RPC.',
   },
 ];
+
+export const modelById = (id: string): RecommendedModel | undefined => RECOMMENDED_MODELS.find((m) => m.id === id);
 
 export const LIMITS = {
   /** a chat request (messages JSON) larger than this is refused */
@@ -62,6 +101,8 @@ export const LIMITS = {
   maxSlots: 16,
   /** link code lifetime */
   linkTtlMs: 5 * 60_000,
+  /** device pairing code lifetime (launcher -> browser approval) */
+  pairTtlMs: 5 * 60_000,
 } as const;
 
 /** heartbeat cadence of workers and the silence after which a worker is considered gone */
