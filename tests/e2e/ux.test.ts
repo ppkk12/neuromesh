@@ -115,6 +115,10 @@ d('E2E: web UI — language, dark mode, BYOK + thinking fold, backup, OGP / PWA'
     await page.waitForFunction(() => document.getElementById('pill-text')!.textContent!.includes('ワーカー 0'));
     expect(await page.isVisible('#no-workers')).toBe(true);
     expect(await page.textContent('#nw-byok')).toContain('自分の OpenAI 互換 API');
+    // the notice's two actions are laid out side by side with a gap, not run together
+    const a = (await page.locator('.notice-actions [data-goto="contribute"]').boundingBox())!;
+    const b = (await page.locator('#nw-settings').boundingBox())!;
+    expect(b.x - (a.x + a.width)).toBeGreaterThanOrEqual(12);
 
     // the notice opens Settings at the BYOK section
     await page.click('#nw-settings');

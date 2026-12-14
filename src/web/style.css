@@ -294,8 +294,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .segment.seg3 { grid-template-columns: repeat(3, 1fr); }
 .settings-group { display: grid; gap: 10px; padding: 12px 14px; border-radius: 12px; background: var(--fill-2); }
 .settings-group h3, .settings-h3 { margin: 0; font-size: 13px; font-weight: 600; }
-.notice-actions { display: flex; gap: 14px; margin-top: 6px; }
 .notice > span { display: block; }
+.notice > .notice-actions { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 6px; }
 :root[data-theme='dark'] .sheet::backdrop { background: rgba(0, 0, 0, 0.5); }
 :root[data-theme='dark'] .send-btn:disabled { background: rgba(10, 132, 255, 0.35); }
 :root[data-theme='dark'] .stop-btn { background: #f5f5f7; color: #1c1c1e; }
