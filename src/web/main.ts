@@ -590,6 +590,8 @@ function wireSettings(): void {
   $<HTMLInputElement>('preset-temp').oninput = (e) => ($('temp-v').textContent = (e.target as HTMLInputElement).value);
   $('preset-save').onclick = async () => {
     const p = readSettings(presetOf(state.presetId));
+    // in effect at once: a message sent while IndexedDB is still writing must already use the saved settings
+    state.presets = state.presets.map((x) => (x.id === p.id ? p : x));
     await savePreset(p);
     await reloadPresets();
     usePreset(p.id);
@@ -599,6 +601,8 @@ function wireSettings(): void {
   $('preset-new').onclick = async () => {
     const p = { ...readSettings(presetOf(state.presetId)), id: uid(), builtin: false };
     p.name = `${p.name}${t('preset.copySuffix')}`;
+    state.presets = [...state.presets, p];
+    usePreset(p.id);
     await savePreset(p);
     await reloadPresets();
     usePreset(p.id);
