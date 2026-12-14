@@ -63,13 +63,15 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
   });
 
   it('UI: zero-worker notice, then the worker CLI registers', async () => {
-    const page = await br.newPage();
+    const page = await br.newPage({ locale: 'ja-JP' });
     await page.goto(BASE);
     await page.waitForFunction(() => document.getElementById('pill-text')!.textContent!.includes('ワーカー 0'));
     expect(await page.isVisible('#no-workers')).toBe(true);
     worker = cli(['start', '--server', BASE, '--token', wtok, '--llama-url', mock.url, '--vram', '24', '--ram', '128']);
     await until(() => worker.out.join('').includes('registered as'), 'worker registered', 20_000);
     expect(worker.out.join('')).toMatch(/ctx 8192 × 2 slot\(s\) · 24 GiB VRAM \+ 128 GiB RAM/);
+    // the DO's 2-token probe through the real CLI and llama-server (mock) admits it to the pool
+    await until(() => worker.out.join('').includes('connection check passed'), 'probe passed', 10_000);
     expect((await stats()).memGiB).toBe(152);
     await page.reload();
     await page.waitForFunction(() => document.getElementById('pill-text')!.textContent!.includes('ワーカー 1'), null, { timeout: 15_000 });
@@ -112,8 +114,33 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
     expect(n.input_tokens).toBeGreaterThan(0);
   });
 
+  it('Anthropic extended thinking: DeepSeek reasoning comes back as signed thinking blocks (stream and non-stream)', async () => {
+    const body = { max_tokens: 200, thinking: { type: 'enabled', budget_tokens: 1024 }, messages: [{ role: 'user', content: 'こんにちは' }] };
+    const r = (await (await fetch(`${api}/v1/messages`, { method: 'POST', body: JSON.stringify(body) })).json()) as { content: { type: string; thinking?: string; signature?: string; text?: string }[] };
+    expect(r.content.map((c) => c.type)).toEqual(['thinking', 'text']);
+    expect(r.content[0]).toMatchObject({ thinking: '考え中…' });
+    expect(r.content[0]!.signature).toMatch(/^neuromesh-/);
+    expect(r.content[1]!.text).toBe('応答: こんにちは');
+
+    const s = await (await fetch(`${api}/v1/messages`, { method: 'POST', body: JSON.stringify({ ...body, stream: true }) })).text();
+    const evs = s.split('\n\n').filter(Boolean).map((b) => JSON.parse(b.split('\n')[1]!.slice(6)) as { type: string; index?: number; content_block?: { type: string }; delta?: { type: string; thinking?: string; text?: string } });
+    expect(evs[1]).toMatchObject({ type: 'content_block_start', index: 0, content_block: { type: 'thinking' } });
+    const deltas = (i: number) => evs.filter((e) => e.type === 'content_block_delta' && e.index === i).map((e) => e.delta!);
+    expect(deltas(0).filter((d) => d.type === 'thinking_delta').map((d) => d.thinking).join('')).toBe('考え中…');
+    // the signature closes the thinking block, right before its content_block_stop
+    const stop0 = evs.findIndex((e) => e.type === 'content_block_stop' && e.index === 0);
+    expect(evs[stop0 - 1]!.delta!.type).toBe('signature_delta');
+    expect(evs.find((e) => e.type === 'content_block_start' && e.index === 1)!.content_block!.type).toBe('text');
+    expect(deltas(1).map((d) => d.text).join('')).toBe('応答: こんにちは');
+
+    // the next turn sends the thinking block back: accepted (and dropped), as with the Anthropic API
+    const again = await fetch(`${api}/v1/messages`, { method: 'POST', body: JSON.stringify({ max_tokens: 50, messages: [...body.messages, { role: 'assistant', content: r.content }, { role: 'user', content: 'ありがとう' }] }) });
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { content: { type: string }[] }).content.map((c) => c.type)).toEqual(['text']);
+  });
+
   it('UI chat: send, reroll, continue, edit & continue, reasoning, history, wipe', async () => {
-    const page = await br.newPage();
+    const page = await br.newPage({ locale: 'ja-JP' });
     page.on('dialog', (dlg) => void dlg.accept());
     await page.goto(BASE);
     const tok = await page.evaluate(() => localStorage.getItem('nm.credit-token')!);
@@ -150,8 +177,14 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
     await page.fill('#prompt', '考えて');
     await page.press('#prompt', 'Enter');
     await settle();
-    expect(await page.locator('.msg-ai .reasoning').last().isVisible()).toBe(true);
-    expect(await page.locator('.msg-ai .reasoning div').last().textContent()).toBe('考え中…');
+    // reasoning_content is folded: a closed "思考プロセス" pill, opened on click
+    const fold = page.locator('.msg-ai .reasoning').last();
+    expect(await fold.isVisible()).toBe(true);
+    expect(await fold.evaluate((e) => (e as HTMLDetailsElement).open)).toBe(false);
+    expect(await fold.locator('summary').textContent()).toContain('思考プロセス');
+    await fold.locator('summary').click();
+    expect(await fold.locator('.thought').textContent()).toBe('考え中…');
+    expect(await lastAi().textContent()).toBe('応答: 考えて');
     // history survives a reload (IndexedDB) and the one-click wipe erases it
     await page.reload();
     await page.waitForSelector('.conv-open');
@@ -166,7 +199,7 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
   });
 
   it('UI sync: QR link code from the PC, opened on a phone, shares the credits', async () => {
-    const ctx = await br.newContext();
+    const ctx = await br.newContext({ locale: 'ja-JP' });
     const pc = await ctx.newPage();
     await pc.goto(BASE);
     const pcTok = await pc.evaluate(() => localStorage.getItem('nm.credit-token')!);
@@ -177,7 +210,7 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
     await pc.waitForSelector('#sync-qr svg');
     const code = (await pc.textContent('#sync-code'))!;
     expect(code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
-    const phoneCtx = await br.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const phoneCtx = await br.newContext({ locale: 'ja-JP', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const phone = await phoneCtx.newPage();
     phone.on('dialog', (dlg) => void dlg.accept());
     await phone.goto(`${BASE}/#link=${code}`);
@@ -193,7 +226,7 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
   });
 
   it('UI contribute page embeds this device token in OS commands', async () => {
-    const page = await br.newPage();
+    const page = await br.newPage({ locale: 'ja-JP' });
     await page.goto(BASE);
     const tok = await page.evaluate(() => localStorage.getItem('nm.credit-token')!);
     await page.click('#mode-contribute');

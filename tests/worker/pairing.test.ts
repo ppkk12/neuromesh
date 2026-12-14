@@ -94,6 +94,19 @@ d('device pairing (workerd)', () => {
     expect((await post('/api/pair/poll', { code: s.code, secret: s.secret })).status).toBe(404);
   });
 
+  it('an approval just before expiry still reaches the launcher after the code would have expired', async () => {
+    const browser = token();
+    const s = (await (await post('/api/pair/start', { device: 'PC' })).json()) as Start;
+    await sleep(3000);
+    expect((await post('/api/pair/approve', { code: s.code }, browser)).status).toBe(200);
+    await sleep(2000); // past the 4 s TTL, the launcher's next poll
+    const done = (await (await post('/api/pair/poll', { code: s.code, secret: s.secret })).json()) as { status: string; token: string };
+    expect(done.status).toBe('approved');
+    expect(await credit(done.token)).toMatchObject({ linked: true });
+    // the token is handed out only once
+    expect((await post('/api/pair/poll', { code: s.code, secret: s.secret })).status).toBe(404);
+  });
+
   it('limits approval brute force per address', async () => {
     const tok = token();
     const codes: number[] = [];

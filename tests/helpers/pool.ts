@@ -1,6 +1,8 @@
 /** Helpers for tests against a local `wrangler dev` (tests/run-workerd.mjs sets NM_BASE). */
 import { readFileSync } from 'node:fs';
 import { PoolClient, poolWsUrl } from '../../src/pool/client.js';
+import { PROBE_PREFIX } from '../../src/pool/constants.js';
+import { sha256Hex } from '../../src/pool/credits.js';
 import { newCreditToken, type JobForWorker, type ServerToWorker } from '../../src/pool/protocol.js';
 
 export const BASE = process.env.NM_BASE ?? 'http://127.0.0.1:8799';
@@ -14,10 +16,15 @@ export async function grant(tok: string, amount: number): Promise<{ balance: num
 export const reset = () => fetch(`${BASE}/api/__test/reset`, { method: 'POST' });
 export const dump = async (): Promise<string> => JSON.stringify(await (await fetch(`${BASE}/api/__test/dump`)).json());
 export const stats = async () => (await (await fetch(`${BASE}/api/pool`)).json()) as {
-  workers: number; slots: number; busy: number; memGiB: number; queue: { priority: number; free: number }; running: number;
+  workers: number; connecting: number; slots: number; busy: number; memGiB: number; queue: { priority: number; free: number }; running: number;
 };
 export const credit = async (tok: string) =>
   (await (await fetch(`${BASE}/api/credit`, { headers: { authorization: `Bearer ${tok}` } })).json()) as { balance: number; priority: boolean; linked: boolean };
+/** unrounded balance of a token's own account (test dump; decay over a test run is negligible) */
+export async function rawBalance(tok: string): Promise<number> {
+  const all = (await (await fetch(`${BASE}/api/__test/dump`)).json()) as { storage: Record<string, { b?: number }> };
+  return all.storage[`a:${await sha256Hex(tok)}`]?.b ?? 0;
+}
 export const workerdLog = (): string => (process.env.NM_WORKERD_LOG ? readFileSync(process.env.NM_WORKERD_LOG, 'utf8') : '');
 
 export const client = (tok = token()) => new PoolClient({ url: poolWsUrl(BASE, 'client'), token: tok, client: 'api' });
@@ -40,6 +47,9 @@ export class FakeWorker {
   readonly jobs: JobForWorker[] = [];
   readonly cancels: string[] = [];
   readonly msgs: ServerToWorker[] = [];
+  /** connection probes the DO sent (answered automatically unless `probe` says otherwise) */
+  readonly probes: JobForWorker[] = [];
+  active = false;
   closed = false;
   closeCode = 0;
   credit = 0;
@@ -47,7 +57,9 @@ export class FakeWorker {
 
   constructor(readonly tok = token(), readonly spec: Record<string, unknown> = {}) {}
 
-  async connect(opts: { heartbeat?: boolean } = {}): Promise<string> {
+  /** probe: 'answer' (default, resolves once active), 'ignore' (never answers), 'empty' (answers without output) */
+  async connect(opts: { heartbeat?: boolean; probe?: 'answer' | 'ignore' | 'empty' } = {}): Promise<string> {
+    const probe = opts.probe ?? 'answer';
     this.ws = new WebSocket(poolWsUrl(BASE, 'worker'));
     await new Promise<void>((r, j) => {
       this.ws.onopen = () => r();
@@ -56,6 +68,15 @@ export class FakeWorker {
     this.ws.onmessage = (ev) => {
       const m = JSON.parse(String(ev.data)) as ServerToWorker;
       this.msgs.push(m);
+      if (m.t === 'job' && m.id.startsWith(PROBE_PREFIX)) {
+        this.probes.push(m);
+        if (probe === 'answer') {
+          this.delta(m.id, 'OK');
+          this.done(m.id, { prompt_tokens: 8, completion_tokens: 1 });
+        } else if (probe === 'empty') this.done(m.id, { prompt_tokens: 8, completion_tokens: 0 });
+        return;
+      }
+      if (m.t === 'active') this.active = true;
       if (m.t === 'job') this.jobs.push(m);
       if (m.t === 'cancel') this.cancels.push(m.id);
       if (m.t === 'credit' || m.t === 'registered') this.credit = m.credit.balance;
@@ -69,6 +90,7 @@ export class FakeWorker {
     const reg = await until(() => this.msgs.find((m) => m.t === 'registered' || m.t === 'error'), 'registered');
     if (reg.t !== 'registered') throw new Error(`register failed: ${JSON.stringify(reg)}`);
     if (opts.heartbeat !== false) this.hb = setInterval(() => this.send({ t: 'hb', ok: true }), 700);
+    if (probe === 'answer') await until(() => this.active, 'probe passed');
     return reg.workerId;
   }
 

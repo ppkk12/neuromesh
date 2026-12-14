@@ -3,39 +3,70 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#F5F5F7" />
-    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#f5f5f7" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="referrer" content="no-referrer" />
-    <meta name="description" content="NeuroMesh — DeepSeek V4.1 Flash Uncensored を、有志の PC で動かす無料の分散プール。" />
+    <meta name="description" content="NeuroMesh — a free, distributed pool that runs DeepSeek V4.1 Flash Uncensored (748B MoE) on volunteers' PCs. No sign-up. / 有志の PC で 748B の DeepSeek を動かす無料の分散プール。ログイン不要。" />
     <title>NeuroMesh · DeepSeek V4.1 Flash</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23007AFF'/%3E%3Cg fill='%23fff'%3E%3Ccircle cx='16' cy='9' r='3'/%3E%3Ccircle cx='9' cy='22' r='3'/%3E%3Ccircle cx='23' cy='22' r='3'/%3E%3C/g%3E%3Cpath d='M16 9 9 22h14z' fill='none' stroke='%23fff' stroke-width='1.6'/%3E%3C/svg%3E" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.json" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="NeuroMesh" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="NeuroMesh" />
+    <meta property="og:title" content="NeuroMesh — DeepSeek V4.1 Flash Uncensored on pooled volunteer GPUs" />
+    <meta property="og:description" content="A free, no-sign-up chat for a 748B MoE model, served by volunteers' PCs over llama.cpp. OpenAI- and Anthropic-compatible local API, one-click launcher to lend your GPU." />
+    <meta property="og:url" content="https://neuromesh-pool.q7xk.workers.dev/" />
+    <meta property="og:image" content="https://neuromesh-pool.q7xk.workers.dev/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="NeuroMesh — 748B DeepSeek on pooled volunteer GPUs. No sign-up." />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="ja_JP" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="NeuroMesh — DeepSeek V4.1 Flash Uncensored on pooled volunteer GPUs" />
+    <meta name="twitter:description" content="Free, no sign-up. A 748B MoE model served by volunteers' PCs over llama.cpp." />
+    <meta name="twitter:image" content="https://neuromesh-pool.q7xk.workers.dev/og.png" />
+    <script>
+      // theme and language before first paint (src/web/theme.ts, src/web/i18n.ts own the logic afterwards)
+      try {
+        var p = localStorage.getItem('nm.theme') || 'system';
+        var d = p === 'dark' || (p !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = d ? 'dark' : 'light';
+        var l = localStorage.getItem('nm.lang');
+        document.documentElement.lang = l || ((navigator.languages || [navigator.language]).some(function (x) { return /^ja\b/i.test(x); }) ? 'ja' : 'en');
+      } catch (e) {}
+    </script>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <div class="app">
-      <aside id="sidebar" class="sidebar" aria-label="サイドバー">
+      <aside id="sidebar" class="sidebar" aria-label="サイドバー" data-i18n-aria="sidebar">
         <div class="sb-head">
           <div class="logo">
-            <svg viewBox="0 0 24 24" aria-hidden="true" class="logo-mark">
-              <rect width="24" height="24" rx="6" fill="#007AFF" />
-              <path d="M12 6.5 6.8 16.5h10.4z" fill="none" stroke="#fff" stroke-width="1.3" stroke-linejoin="round" />
-              <circle cx="12" cy="6.5" r="2.1" fill="#fff" /><circle cx="6.8" cy="16.5" r="2.1" fill="#fff" /><circle cx="17.2" cy="16.5" r="2.1" fill="#fff" />
-            </svg>
+            <svg viewBox="0 0 32 32" aria-hidden="true" class="logo-mark"><defs><linearGradient id="nmlogob" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1E1B4B"/><stop offset="1" stop-color="#0B1026"/></linearGradient><linearGradient id="nmlogoc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22D3EE"/><stop offset=".55" stop-color="#8B5CF6"/><stop offset="1" stop-color="#F472B6"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#nmlogob)"/><path d="M16 6.4 L24.31 11.2 L24.31 20.8 L16 25.6 L7.69 20.8 L7.69 11.2Z" fill="none" stroke="#A5B4FC" stroke-opacity=".35" stroke-width="1"/><path d="M16 16L16 6.4M16 16L24.31 11.2M16 16L24.31 20.8M16 16L16 25.6M16 16L7.69 20.8M16 16L7.69 11.2" stroke="url(#nmlogoc)" stroke-width="1.3" stroke-linecap="round"/><g fill="#E0E7FF"><circle cx="16" cy="6.4" r="2"/><circle cx="24.31" cy="11.2" r="2"/><circle cx="24.31" cy="20.8" r="2"/><circle cx="16" cy="25.6" r="2"/><circle cx="7.69" cy="20.8" r="2"/><circle cx="7.69" cy="11.2" r="2"/></g><circle cx="16" cy="16" r="6.2" fill="url(#nmlogoc)" opacity=".28"/><circle cx="16" cy="16" r="4.3" fill="url(#nmlogoc)"/><circle cx="16" cy="16" r="1.6" fill="#fff"/></svg>
             <span class="logo-text">NeuroMesh</span>
           </div>
-          <div class="segment" role="tablist" aria-label="モード">
-            <button type="button" role="tab" id="mode-chat" class="seg-btn" aria-selected="true" aria-controls="chat-mode">Chat</button>
-            <button type="button" role="tab" id="mode-contribute" class="seg-btn" aria-selected="false" aria-controls="contribute-mode">GPU を貸す</button>
+          <div class="segment" role="tablist" aria-label="モード" data-i18n-aria="mode">
+            <button type="button" role="tab" id="mode-chat" class="seg-btn" aria-selected="true" aria-controls="chat-mode" data-i18n="mode.chat">Chat</button>
+            <button type="button" role="tab" id="mode-contribute" class="seg-btn" aria-selected="false" aria-controls="contribute-mode" data-i18n="mode.contribute">GPU を貸す</button>
           </div>
-          <button id="new-chat" type="button" class="btn btn-secondary btn-block">＋ 新しい会話</button>
+          <button id="new-chat" type="button" class="btn btn-secondary btn-block" data-i18n="newChat">＋ 新しい会話</button>
         </div>
         <div class="sb-scroll">
-          <h2 class="sb-label">履歴（この端末のみ）</h2>
+          <h2 class="sb-label" data-i18n="history">履歴（この端末のみ）</h2>
           <ul id="conv-list" class="conv-list"></ul>
         </div>
         <div class="sb-foot">
           <div id="credit-card" class="credit-card" aria-live="polite"></div>
-          <button id="wipe" type="button" class="btn btn-ghost btn-block danger">履歴をすべて消去</button>
+          <div class="backup-row" role="group" aria-label="会話のバックアップ" data-i18n-aria="backup.title">
+            <button id="backup-export" type="button" class="btn btn-ghost" data-i18n="backup.export" data-i18n-title="backup.title">書き出し</button>
+            <label class="btn btn-ghost file-btn"><span data-i18n="backup.import">読み込み</span><input id="backup-import" type="file" accept=".json,application/json" hidden /></label>
+          </div>
+          <button id="wipe" type="button" class="btn btn-ghost btn-block danger" data-i18n="wipe">履歴をすべて消去</button>
         </div>
       </aside>
       <div id="scrim" class="scrim" hidden></div>
@@ -43,14 +74,19 @@
       <div class="main">
         <header class="toolbar">
           <div class="tb-left">
-            <button id="menu" type="button" class="icon-btn menu-btn" aria-label="メニュー" aria-controls="sidebar" aria-expanded="false">
+            <button id="menu" type="button" class="icon-btn menu-btn" aria-label="メニュー" data-i18n-aria="menu" aria-controls="sidebar" aria-expanded="false">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
             </button>
             <span class="model-name">DeepSeek V4.1 Flash <span class="tag">Uncensored</span></span>
           </div>
-          <div id="pool-pill" class="status-pill" title="オンラインワーカー / 待機キュー"><span class="dot" aria-hidden="true"></span><span id="pill-text" class="mono"></span></div>
+          <div id="pool-pill" class="status-pill" title="オンラインワーカー / 待機キュー" data-i18n-title="pill.title"><span class="dot" aria-hidden="true"></span><span id="pill-text" class="mono"></span></div>
           <div class="tb-right">
-            <button id="open-settings" type="button" class="icon-btn" aria-label="生成設定とプリセット" title="生成設定とプリセット">
+            <button id="lang-toggle" type="button" class="lang-toggle" data-i18n-aria="lang.toggle" data-i18n-title="lang.toggle"><span data-l="ja">JA</span><span data-l="en">EN</span></button>
+            <button id="theme-toggle" type="button" class="icon-btn" data-i18n-aria="theme" data-i18n-title="theme">
+              <svg class="i-sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7l1.3 1.3M14 14l1.3 1.3M4.7 15.3 6 14M14 6l1.3-1.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <svg class="i-moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.2 12.6A6.6 6.6 0 0 1 7.4 3.8a6.6 6.6 0 1 0 8.8 8.8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="open-settings" type="button" class="icon-btn" aria-label="設定" title="設定" data-i18n-aria="settings.open" data-i18n-title="settings.open">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8M15 6h1M4 14h2M9 14h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="13.5" cy="6" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="7.5" cy="14" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
             </button>
           </div>
@@ -61,16 +97,18 @@
             <div class="chat-col">
               <div id="hero" class="hero">
                 <h1 class="hero-title">DeepSeek V4.1 Flash Uncensored</h1>
-                <p class="hero-sub">ログイン不要でGPUを寄せ集めて748Bを動かすプロジェクト</p>
+                <p class="hero-sub" data-i18n="hero.sub">ログイン不要でGPUを寄せ集めて748Bを動かすプロジェクト</p>
                 <div class="stat-row">
-                  <div class="stat"><div id="st-workers" class="stat-v num">–</div><div class="stat-k">オンラインワーカー</div></div>
-                  <div class="stat"><div id="st-queue" class="stat-v num">–</div><div class="stat-k">待機キュー</div></div>
-                  <div class="stat"><div id="st-credit" class="stat-v num">–</div><div class="stat-k">自分のクレジット</div></div>
+                  <div class="stat"><div id="st-workers" class="stat-v num">–</div><div class="stat-k" data-i18n="stat.workers">オンラインワーカー</div></div>
+                  <div class="stat"><div id="st-queue" class="stat-v num">–</div><div class="stat-k" data-i18n="stat.queue">待機キュー</div></div>
+                  <div class="stat"><div id="st-credit" class="stat-v num">–</div><div class="stat-k" data-i18n="stat.credit">自分のクレジット</div></div>
                 </div>
                 <div id="no-workers" class="notice" hidden>
-                  <strong>いまオンラインのワーカーは 0 台です。</strong>
-                  送信した質問はキューで待ち、ワーカーが参加すると自動で処理されます。
-                  手元に GPU / 大容量 RAM の PC があれば <button type="button" class="link-btn" data-goto="contribute">GPU を貸す</button> から参加できます。
+                  <strong data-i18n="nw.title">いまオンラインのワーカーは 0 台です。</strong>
+                  <span data-i18n="nw.body">送信した質問はキューで待ち、ワーカーが参加すると自動で処理されます。</span>
+                  <span data-i18n="nw.join">手元に GPU / 大容量 RAM の PC があれば「GPU を貸す」から参加できます。</span>
+                  <span id="nw-byok" data-i18n="nw.byok"></span>
+                  <span class="notice-actions"><button type="button" class="link-btn" data-goto="contribute" data-i18n="nw.goContribute">GPU を貸す</button><button type="button" class="link-btn" id="nw-settings" data-i18n="nw.goSettings">自分の API を設定</button></span>
                 </div>
               </div>
               <div id="chat" class="chat-view"></div>
@@ -79,11 +117,11 @@
           <div class="composer-wrap">
             <div id="preset-chip" class="preset-chip"></div>
             <form id="chat-form" class="composer" autocomplete="off">
-              <textarea id="prompt" rows="1" placeholder="メッセージを入力（Shift+Enter で改行）" aria-label="メッセージ"></textarea>
-              <button id="send" type="submit" class="send-btn" aria-label="送信">
+              <textarea id="prompt" rows="1" placeholder="メッセージを入力（Shift+Enter で改行）" aria-label="メッセージ" data-i18n-placeholder="prompt" data-i18n-aria="prompt.aria"></textarea>
+              <button id="send" type="submit" class="send-btn" aria-label="送信" data-i18n-aria="send">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
               </button>
-              <button id="stop" type="button" class="send-btn stop-btn" aria-label="生成を停止" hidden>
+              <button id="stop" type="button" class="send-btn stop-btn" aria-label="生成を停止" data-i18n-aria="stop" hidden>
                 <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor" /></svg>
               </button>
             </form>
@@ -101,26 +139,62 @@
     <dialog id="settings" class="sheet" aria-labelledby="settings-h">
       <form method="dialog" class="sheet-inner">
         <div class="sheet-head">
-          <h2 id="settings-h">生成設定・プリセット</h2>
-          <button type="submit" class="icon-btn" aria-label="閉じる"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
+          <h2 id="settings-h" data-i18n="settings.title">設定</h2>
+          <button type="submit" class="icon-btn" aria-label="閉じる" data-i18n-aria="close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
         </div>
-        <label class="field"><span class="field-label">プリセット</span>
+        <div class="settings-group">
+          <h3 data-i18n="appearance">表示</h3>
+          <div class="grid2">
+            <div class="field"><span class="field-label" data-i18n="theme">テーマ</span>
+              <div class="segment seg3" role="radiogroup" id="theme-seg" aria-label="theme">
+                <button type="button" role="radio" class="seg-btn" data-theme-pref="light" data-i18n="theme.light">ライト</button>
+                <button type="button" role="radio" class="seg-btn" data-theme-pref="dark" data-i18n="theme.dark">ダーク</button>
+                <button type="button" role="radio" class="seg-btn" data-theme-pref="system" data-i18n="theme.system">システム</button>
+              </div>
+            </div>
+            <div class="field"><span class="field-label" data-i18n="language">言語</span>
+              <div class="segment" role="radiogroup" id="lang-seg" aria-label="language">
+                <button type="button" role="radio" class="seg-btn" data-lang="ja">日本語</button>
+                <button type="button" role="radio" class="seg-btn" data-lang="en">English</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <h3 class="settings-h3" data-i18n="settings.presets">プリセット</h3>
+        <label class="field"><span class="field-label" data-i18n="preset">プリセット</span>
           <span class="row"><select id="preset-select"></select>
-          <button id="preset-new" type="button" class="btn btn-secondary">複製して新規</button>
-          <button id="preset-delete" type="button" class="btn btn-ghost danger">削除</button></span>
+          <button id="preset-new" type="button" class="btn btn-secondary" data-i18n="preset.dup">複製して新規</button>
+          <button id="preset-delete" type="button" class="btn btn-ghost danger" data-i18n="delete">削除</button></span>
         </label>
-        <label class="field"><span class="field-label">名前</span><input id="preset-name" type="text" maxlength="60" /></label>
-        <label class="field"><span class="field-label">システムプロンプト</span><textarea id="preset-system" rows="7" spellcheck="false"></textarea></label>
+        <label class="field"><span class="field-label" data-i18n="preset.name">名前</span><input id="preset-name" type="text" maxlength="60" /></label>
+        <label class="field"><span class="field-label" data-i18n="preset.system">システムプロンプト</span><textarea id="preset-system" rows="7" spellcheck="false"></textarea></label>
         <div class="grid2">
           <label class="field"><span class="field-label">temperature <span id="temp-v" class="mono"></span></span><input id="preset-temp" type="range" min="0" max="2" step="0.05" /></label>
           <label class="field"><span class="field-label">max_tokens</span><input id="preset-max" type="number" min="16" max="8192" step="16" /></label>
         </div>
-        <label class="switch"><input id="preset-reasoning" type="checkbox" /><span>推論（thinking）を有効にする</span></label>
+        <label class="switch"><input id="preset-reasoning" type="checkbox" /><span data-i18n="preset.reasoning">推論（thinking）を有効にする</span></label>
         <div class="row gap">
-          <button id="preset-save" type="button" class="btn btn-primary">保存</button>
-          <label class="btn btn-secondary file-btn">キャラカード（PNG / JSON）を読み込む<input id="card-file" type="file" accept=".png,.json,image/png,application/json" hidden /></label>
+          <button id="preset-save" type="button" class="btn btn-primary" data-i18n="save">保存</button>
+          <label class="btn btn-secondary file-btn"><span data-i18n="preset.card">キャラカード（PNG / JSON）を読み込む</span><input id="card-file" type="file" accept=".png,.json,image/png,application/json" hidden /></label>
         </div>
         <p id="settings-msg" class="field-hint" role="status"></p>
+        <div class="settings-group" id="byok">
+          <h3 data-i18n="byok.title">自分の API（ワーカー 0 台のとき）</h3>
+          <p class="field-hint" data-i18n="byok.hint"></p>
+          <label class="field"><span class="field-label" data-i18n="byok.base">Base URL</span><input id="byok-base" type="url" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off" /></label>
+          <div class="grid2">
+            <label class="field"><span class="field-label" data-i18n="byok.key">API キー</span><input id="byok-key" type="password" placeholder="sk-…" spellcheck="false" autocomplete="off" /></label>
+            <label class="field"><span class="field-label" data-i18n="byok.model">モデル</span><input id="byok-model" type="text" placeholder="deepseek-chat" spellcheck="false" autocomplete="off" /></label>
+          </div>
+          <label class="field"><span class="field-label" data-i18n="byok.mode">使うとき</span>
+            <select id="byok-mode"><option value="auto" data-i18n="byok.auto"></option><option value="always" data-i18n="byok.always"></option><option value="off" data-i18n="byok.off"></option></select>
+          </label>
+          <div class="row gap">
+            <button id="byok-save" type="button" class="btn btn-primary" data-i18n="byok.save">API を保存</button>
+            <button id="byok-forget" type="button" class="btn btn-ghost danger" data-i18n="byok.forget">キーを消去</button>
+          </div>
+          <p id="byok-msg" class="field-hint" role="status"></p>
+        </div>
       </form>
     </dialog>
 
@@ -128,28 +202,28 @@
     <dialog id="sync" class="sheet" aria-labelledby="sync-h">
       <form method="dialog" class="sheet-inner">
         <div class="sheet-head">
-          <h2 id="sync-h">PC ↔ スマホ同期</h2>
-          <button type="submit" class="icon-btn" aria-label="閉じる"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
+          <h2 id="sync-h" data-i18n="sync.title">PC ↔ スマホ同期</h2>
+          <button type="submit" class="icon-btn" aria-label="閉じる" data-i18n-aria="close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
         </div>
-        <p class="field-hint">同じクレジットを別の端末で使えるようにします。コードは 5 分間・1 回だけ有効です。リンクしてもトークン自体は端末の外に出ません。</p>
+        <p class="field-hint" data-i18n="sync.hint">同じクレジットを別の端末で使えるようにします。コードは 5 分間・1 回だけ有効です。リンクしてもトークン自体は端末の外に出ません。</p>
         <div class="segment" role="tablist">
-          <button type="button" role="tab" id="sync-tab-issue" class="seg-btn" aria-selected="true">この端末のコードを発行</button>
-          <button type="button" role="tab" id="sync-tab-enter" class="seg-btn" aria-selected="false">コードを入力・読み取り</button>
+          <button type="button" role="tab" id="sync-tab-issue" class="seg-btn" aria-selected="true" data-i18n="sync.issue">この端末のコードを発行</button>
+          <button type="button" role="tab" id="sync-tab-enter" class="seg-btn" aria-selected="false" data-i18n="sync.enter">コードを入力・読み取り</button>
         </div>
         <div id="sync-issue" class="sync-pane">
-          <button id="sync-make" type="button" class="btn btn-primary">リンクコードを発行</button>
+          <button id="sync-make" type="button" class="btn btn-primary" data-i18n="sync.make">リンクコードを発行</button>
           <div id="sync-qr" class="qr"></div>
           <div id="sync-code" class="link-code mono"></div>
           <p id="sync-exp" class="field-hint"></p>
         </div>
         <div id="sync-enter" class="sync-pane" hidden>
-          <label class="field"><span class="field-label">リンクコード</span>
+          <label class="field"><span class="field-label" data-i18n="sync.code">リンクコード</span>
             <span class="row"><input id="sync-input" type="text" inputmode="latin" autocapitalize="characters" maxlength="9" placeholder="XXXX-XXXX" class="mono" />
-            <button id="sync-redeem" type="button" class="btn btn-primary">リンク</button></span>
+            <button id="sync-redeem" type="button" class="btn btn-primary" data-i18n="sync.redeem">リンク</button></span>
           </label>
-          <button id="sync-scan" type="button" class="btn btn-secondary" hidden>カメラで QR を読み取る</button>
+          <button id="sync-scan" type="button" class="btn btn-secondary" data-i18n="sync.scan" hidden>カメラで QR を読み取る</button>
           <video id="sync-video" class="scan-video" playsinline muted hidden></video>
-          <button id="sync-unlink" type="button" class="btn btn-ghost danger">この端末のリンクを解除</button>
+          <button id="sync-unlink" type="button" class="btn btn-ghost danger" data-i18n="sync.unlink">この端末のリンクを解除</button>
         </div>
         <p id="sync-msg" class="field-hint" role="status"></p>
       </form>
@@ -159,21 +233,21 @@
     <dialog id="pair" class="sheet pair-sheet" aria-labelledby="pair-h">
       <form method="dialog" class="sheet-inner">
         <div class="sheet-head">
-          <h2 id="pair-h">この PC をあなたのクレジットに紐づけますか？</h2>
-          <button type="submit" class="icon-btn" aria-label="閉じる" value="cancel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
+          <h2 id="pair-h" data-i18n="pair.title">この PC をあなたのクレジットに紐づけますか？</h2>
+          <button type="submit" class="icon-btn" aria-label="閉じる" data-i18n-aria="close" value="cancel"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
         </div>
         <div class="pair-device">
           <svg class="pair-icon" viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="9" width="36" height="24" rx="3" fill="none" stroke="currentColor" stroke-width="2.4" /><path d="M17 40h14M24 33v7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" /></svg>
-          <div><div id="pair-device" class="pair-name"></div><div class="field-hint">ペアリングコード <span id="pair-code" class="mono"></span> · <span id="pair-exp"></span></div></div>
+          <div><div id="pair-device" class="pair-name"></div><div class="field-hint"><span data-i18n="pair.codeLabel">ペアリングコード</span> <span id="pair-code" class="mono"></span> · <span id="pair-exp"></span></div></div>
         </div>
-        <p id="pair-text" class="field-hint">承認すると、この PC のランチャーがあなたのクレジットで稼ぎ、使えるようになります。トークンのコピーや入力は不要です。心当たりのないコードなら承認しないでください。</p>
+        <p id="pair-text" class="field-hint" data-i18n="pair.text">承認すると、この PC のランチャーがあなたのクレジットで稼ぎ、使えるようになります。トークンのコピーや入力は不要です。心当たりのないコードなら承認しないでください。</p>
         <div id="pair-actions" class="pair-actions">
-          <button type="submit" class="btn btn-secondary" value="cancel">キャンセル</button>
-          <button id="pair-approve" type="button" class="btn btn-primary">この PC を自分のクレジットに紐づける</button>
+          <button type="submit" class="btn btn-secondary" value="cancel" data-i18n="cancel">キャンセル</button>
+          <button id="pair-approve" type="button" class="btn btn-primary" data-i18n="pair.approve">この PC を自分のクレジットに紐づける</button>
         </div>
         <div id="pair-done" class="pair-done" hidden>
           <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="20" fill="#34c759" /><path d="m15 24 6 6 12-13" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          <div><strong>紐づけました</strong><div class="field-hint">ランチャーが自動でクレジットを受け取りました。このタブは閉じて構いません。</div></div>
+          <div><strong data-i18n="pair.done">紐づけました</strong><div class="field-hint" data-i18n="pair.doneText">ランチャーが自動でクレジットを受け取りました。このタブは閉じて構いません。</div></div>
         </div>
         <p id="pair-msg" class="field-hint" role="status"></p>
       </form>

@@ -103,7 +103,17 @@ export const LIMITS = {
   linkTtlMs: 5 * 60_000,
   /** device pairing code lifetime (launcher -> browser approval) */
   pairTtlMs: 5 * 60_000,
+  /** a registered worker must answer the connection probe (a 2-token generation) within this time (ms) */
+  probeTimeoutMs: 90_000,
+  /** flow control towards clients that acknowledge (hello `flow: true`): unacknowledged delta bytes in flight, and
+   *  how long output may be held back without the client acknowledging anything before its job is cut off (the
+   *  held-back text itself is bounded by maxOutputBytes) */
+  flowWindowBytes: 256 * 1024,
+  flowStallMs: 30_000,
 } as const;
+
+/** a job id with this prefix is the DO's connection probe, not a user request */
+export const PROBE_PREFIX = 'probe-';
 
 /** heartbeat cadence of workers and the silence after which a worker is considered gone */
 export const HEARTBEAT = { intervalMs: 15_000, timeoutMs: 45_000 } as const;

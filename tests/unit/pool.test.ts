@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CREDIT_RULES, applyCredit, balanceOf, clampMemGiB, creditInfo, decayed, sha256Hex, timeCredit, tokenCredit } from '../../src/pool/credits.js';
+import { CREDIT_RULES, applyCredit, balanceOf, clampMemGiB, creditInfo, decayed, measuredTps, sha256Hex, speedFactor, timeCredit, tokenCredit, workerEarn } from '../../src/pool/credits.js';
 import { LINK_ALPHABET, formatLinkCode, linkCodeFromHash, newLinkCode, normalizeLinkCode } from '../../src/pool/linkcode.js';
 import { CREDIT_TOKEN_RE, checkChat, checkMessages, checkParams, checkRegister, checkToolDeltas, estimateTokens, newCreditToken } from '../../src/pool/protocol.js';
 import { Scheduler, takeToken } from '../../src/pool/scheduler.js';
@@ -61,9 +61,14 @@ describe('protocol', () => {
 });
 
 describe('credits', () => {
-  it('pays lent memory x time with a grace cap', () => {
-    expect(timeCredit(60_000, 100)).toBeCloseTo(CREDIT_RULES.graceMs / 60_000, 6); // capped at 45 s
-    expect(timeCredit(30_000, 100)).toBeCloseTo(0.5, 6);
+  it('pays lent memory x time only as a small bonus: memory capped at 64 GiB, gaps capped at 45 s', () => {
+    const perMin = CREDIT_RULES.timeMemCapGiB * CREDIT_RULES.perGiBMinute;
+    expect(timeCredit(60_000, 100)).toBeCloseTo((CREDIT_RULES.graceMs / 60_000) * perMin, 9); // capped at 45 s
+    expect(timeCredit(30_000, 100)).toBeCloseTo(0.016, 9);
+    // claiming 1 TB does not pay more than 64 GiB, and an hour of idle lending is worth < 2 credits
+    expect(timeCredit(30_000, 1024)).toBe(timeCredit(30_000, 64));
+    expect(timeCredit(30_000, 16)).toBeCloseTo(0.004, 9);
+    expect(perMin * 60).toBeLessThan(2);
     expect(timeCredit(-1, 100)).toBe(0);
     expect(clampMemGiB(24, 2000)).toBe(1024);
   });
@@ -73,14 +78,39 @@ describe('credits', () => {
     expect(decayed(100, CREDIT_RULES.halfLifeMs)).toBeCloseTo(50, 6);
   });
 
+  it('earns mainly for finished tokens, weighted by the speed the DO measured (0.5x .. 1.5x)', () => {
+    const u = { prompt_tokens: 4000, completion_tokens: 1000 };
+    expect(speedFactor(undefined)).toBe(1);
+    expect(speedFactor(CREDIT_RULES.refTps)).toBe(1);
+    expect(speedFactor(5)).toBe(0.5);
+    expect(speedFactor(30)).toBeCloseTo(1.5, 9);
+    expect(speedFactor(10_000)).toBe(1.5);
+    expect(speedFactor(Number.NaN)).toBe(1);
+    expect(workerEarn(u, 10)).toBeCloseTo(1, 9);
+    expect(workerEarn(u, 40)).toBeCloseTo(3, 9);
+    // a busy hour at 20 tok/s (72k tokens) is worth over 30x an idle hour of the time bonus (~1.9 credits)
+    const idleHour = 60 * CREDIT_RULES.timeMemCapGiB * CREDIT_RULES.perGiBMinute;
+    expect(workerEarn({ prompt_tokens: 0, completion_tokens: 72_000 }, 20)).toBeGreaterThan(30 * idleHour);
+  });
+
+  it('measures generation speed from relayed output, never from the worker report', () => {
+    expect(measuredTps(100, 0, 10_000)).toBe(10);
+    // one frame: span 0 counts as 1 s
+    expect(measuredTps(1000, 5_000, 5_000)).toBe(1000);
+    // a short answer inside a second is not judged
+    expect(measuredTps(3, 0, 200)).toBeUndefined();
+    expect(measuredTps(0, 0, 5_000)).toBeUndefined();
+    expect(measuredTps(10, undefined, 5_000)).toBeUndefined();
+  });
+
   it('applies operations (time once per account, spend floors at 0)', () => {
     let a = applyCredit(undefined, { op: 'earn', amount: 5 }, 0);
     expect(a!.b).toBe(5);
     a = applyCredit(a, { op: 'time', memGiB: 100, from: 0 }, 30_000);
-    expect(a!.b).toBeCloseTo(5.5, 3); // 7-day half-life decay over 30 s is ~0.0002
+    expect(a!.b).toBeCloseTo(5.016, 3); // 7-day half-life decay over 30 s is ~0.0002
     // a second worker of the same account reporting the same span earns nothing more
     a = applyCredit(a, { op: 'time', memGiB: 100, from: 0 }, 30_000);
-    expect(a!.b).toBeCloseTo(5.5, 3);
+    expect(a!.b).toBeCloseTo(5.016, 3);
     a = applyCredit(a, { op: 'spend', amount: 99 }, 30_000);
     expect(a!.b).toBe(0);
     expect(applyCredit(undefined, { op: 'spend', amount: 1 }, 0)).toBeUndefined();

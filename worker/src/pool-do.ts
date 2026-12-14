@@ -11,10 +11,20 @@
  *    to resume on another worker) and dropped when it ends.
  *  - socket attachments (survive hibernation) hold kind, account id, token hash and the worker spec.
  *  - while anything is queued, running or a worker is online an alarm ticks (heartbeat timeouts, stalled jobs,
- *    queue TTL), which also keeps the object resident so the in-memory queue is not lost to hibernation.
+ *    queue TTL, probe deadlines), which also keeps the object resident so the in-memory queue is not lost to
+ *    hibernation.
+ *
+ * Robustness:
+ *  - probe: a freshly registered worker gets one 2-token job (`probe-…`) and joins the active pool only after it
+ *    answered it; a worker that fails or misses the deadline is disconnected.
+ *  - flow control: towards clients that acknowledge (hello `flow: true`) at most a window of unacknowledged output is
+ *    in flight; the rest is coalesced and held back, and a job whose client acknowledged nothing for flowStallMs
+ *    while output waits is cut off (`slow_client`). The worker is still paid for what it generated.
+ *  - credits: workers earn mainly for finished tokens, weighted by the generation speed this object measures; the
+ *    memory x time part is a small capped availability bonus (src/pool/credits.ts).
  */
 import { DurableObject } from 'cloudflare:workers';
-import { HEARTBEAT, LIMITS, MODEL_ALIASES, MODEL_ID, MODEL_LABEL, POOL_ID } from '../../src/pool/constants.js';
+import { HEARTBEAT, LIMITS, MODEL_ALIASES, MODEL_ID, MODEL_LABEL, POOL_ID, PROBE_PREFIX } from '../../src/pool/constants.js';
 import {
   type CreditAccount,
   type CreditOp,
@@ -22,8 +32,10 @@ import {
   balanceOf,
   clampMemGiB,
   creditInfo,
+  measuredTps,
   sha256Hex,
   tokenCredit,
+  workerEarn,
 } from '../../src/pool/credits.js';
 import { formatLinkCode, newLinkCode, normalizeLinkCode } from '../../src/pool/linkcode.js';
 import {
@@ -34,6 +46,7 @@ import {
   type Lane,
   type ServerToClient,
   type ServerToWorker,
+  type ToolCallDelta,
   type Usage,
   type WorkerSpec,
   CREDIT_TOKEN_RE,
@@ -41,6 +54,7 @@ import {
   checkParams,
   checkRegister,
   checkToolDeltas,
+  deltaBytes,
   estimateTokens,
   isObj,
   promptTokensEstimate,
@@ -61,6 +75,8 @@ interface Conn {
   // client
   /** client job id -> server job id */
   jobs: Map<string, string>;
+  /** the client acknowledges delta bytes (flow control) */
+  flow: boolean;
   // worker
   workerId?: string;
   spec?: WorkerSpec;
@@ -68,6 +84,8 @@ interface Conn {
   hbAt: number;
   ok: boolean;
   active: Set<string>;
+  /** connection probe in flight (the worker is not active until it answered) */
+  probe?: { id: string; at: number; out: number };
 }
 
 interface Attachment {
@@ -79,6 +97,8 @@ interface Attachment {
   spec?: WorkerSpec;
   hb?: number;
   ok?: boolean;
+  f?: boolean;
+  pr?: { id: string; at: number };
 }
 
 interface Job {
@@ -101,6 +121,15 @@ interface Job {
   outBytes: number;
   attempts: number;
   lastOut: number;
+  /** first output of the current attempt (generation speed) */
+  firstOut?: number;
+  /** flow control: delta bytes sent to / acknowledged by the client, output held back */
+  sent: number;
+  acked: number;
+  pend: { c: string; r: string; tc: ToolCallDelta[] } | null;
+  pendBytes: number;
+  /** since when output waits without the client acknowledging anything */
+  holdSince: number;
 }
 
 interface LinkRecord {
@@ -120,6 +149,8 @@ interface PairRecord {
 }
 
 const PAIR_DEVICE_MAX = 80;
+/** how long an approved pairing waits for the launcher to pick its token up */
+const PAIR_PICKUP_MS = 60_000;
 
 const enc = new TextEncoder();
 const bytesOf = (s: string): number => enc.encode(s).length;
@@ -153,6 +184,9 @@ export class PoolDO extends DurableObject<Env> {
   private readonly freeIpPerMin: number;
   private readonly linkTtl: number;
   private readonly pairTtl: number;
+  private readonly probeTimeout: number;
+  private readonly flowWindow: number;
+  private readonly flowStall: number;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -165,6 +199,9 @@ export class PoolDO extends DurableObject<Env> {
     this.freeIpPerMin = n(env.FREE_IP_PER_MIN, this.freePerMin * 2);
     this.linkTtl = n(env.LINK_TTL_MS, LIMITS.linkTtlMs);
     this.pairTtl = n(env.PAIR_TTL_MS, LIMITS.pairTtlMs);
+    this.probeTimeout = n(env.PROBE_TIMEOUT_MS, LIMITS.probeTimeoutMs);
+    this.flowWindow = n(env.FLOW_WINDOW_BYTES, LIMITS.flowWindowBytes);
+    this.flowStall = n(env.FLOW_STALL_MS, LIMITS.flowStallMs);
     // rebuild connections after a hibernation wake-up
     for (const ws of ctx.getWebSockets()) {
       const a = ws.deserializeAttachment() as Attachment | null;
@@ -172,6 +209,8 @@ export class PoolDO extends DurableObject<Env> {
       const c = this.newConn(ws, a.k, a.ip);
       if (a.a) c.acct = a.a;
       if (a.th) c.tokHash = a.th;
+      if (a.f) c.flow = true;
+      if (a.pr) c.probe = { id: a.pr.id, at: a.pr.at, out: 0 };
       if (a.k === 'worker' && a.spec && a.wid) {
         c.workerId = a.wid;
         c.spec = a.spec;
@@ -183,7 +222,7 @@ export class PoolDO extends DurableObject<Env> {
   }
 
   private newConn(ws: WebSocket, kind: 'client' | 'worker', ip: string): Conn {
-    const c: Conn = { ws, kind, ip, dead: false, jobs: new Map(), memGiB: 0, hbAt: Date.now(), ok: false, active: new Set() };
+    const c: Conn = { ws, kind, ip, dead: false, jobs: new Map(), flow: false, memGiB: 0, hbAt: Date.now(), ok: false, active: new Set() };
     this.conns.set(ws, c);
     return c;
   }
@@ -192,6 +231,8 @@ export class PoolDO extends DurableObject<Env> {
     const a: Attachment = { k: c.kind, ip: c.ip };
     if (c.acct) a.a = c.acct;
     if (c.tokHash) a.th = c.tokHash;
+    if (c.flow) a.f = true;
+    if (c.probe) a.pr = { id: c.probe.id, at: c.probe.at };
     if (c.kind === 'worker' && c.spec && c.workerId) {
       a.wid = c.workerId;
       a.spec = c.spec;
@@ -282,6 +323,9 @@ export class PoolDO extends DurableObject<Env> {
       if (!rec || rec.exp < now) return err('invalid_code', 'pairing code is unknown or expired', 404);
       if (rec.a && rec.a !== acct) return err('already_approved', 'this pairing was approved by another account', 409);
       rec.a = acct;
+      // an approval right before expiry must still reach the launcher (it polls every 2 s): keep an approved
+      // pairing for the pickup window; only the holder of the secret can collect it
+      rec.exp = Math.max(rec.exp, now + PAIR_PICKUP_MS);
       await this.ctx.storage.put(`p:${code}`, rec);
       return json({ ok: true, device: rec.dev, ...(await this.creditOf(acct)) });
     }
@@ -535,8 +579,9 @@ export class PoolDO extends DurableObject<Env> {
         }
         c.tokHash = await sha256Hex(m.token);
         c.acct = await this.accountOf(c.tokHash);
+        c.flow = m.flow === true;
         this.persist(c);
-        return this.send(c, { t: 'ready', credit: await this.creditOf(c.acct) });
+        return this.send(c, { t: 'ready', credit: await this.creditOf(c.acct), ...(c.flow ? { ackBytes: Math.max(1024, Math.floor(this.flowWindow / 4)) } : {}) });
       }
       case 'chat':
         return this.onChat(c, m);
@@ -544,6 +589,18 @@ export class PoolDO extends DurableObject<Env> {
         const sid = typeof m.id === 'string' ? c.jobs.get(m.id) : undefined;
         const j = sid ? this.jobs.get(sid) : undefined;
         if (j) await this.cancelJob(j, true);
+        return;
+      }
+      case 'ack': {
+        const sid = typeof m.id === 'string' ? c.jobs.get(m.id) : undefined;
+        const j = sid ? this.jobs.get(sid) : undefined;
+        if (!j || typeof m.n !== 'number' || !Number.isFinite(m.n)) return;
+        const n = Math.min(m.n, j.sent);
+        if (n > j.acked) {
+          j.acked = n;
+          j.holdSince = Date.now();
+        }
+        this.flush(j, false);
         return;
       }
       default:
@@ -582,6 +639,7 @@ export class PoolDO extends DurableObject<Env> {
     const j: Job = {
       id: randomId(12), lane, enqueuedAt: now, client: c, cid: v.value.id, acct, messages: v.value.messages, params,
       continue: v.value.continue, promptEst, content: '', reasoningBytes: 0, toolBytes: 0, outBytes: 0, attempts: 0, lastOut: now,
+      sent: 0, acked: 0, pend: null, pendBytes: 0, holdSince: now,
     };
     this.jobs.set(j.id, j);
     c.jobs.set(j.cid, j.id);
@@ -612,22 +670,28 @@ export class PoolDO extends DurableObject<Env> {
       c.memGiB = clampMemGiB(spec.vramGiB, spec.ramGiB);
       c.workerId = randomId(6);
       c.hbAt = Date.now();
-      c.ok = true;
+      // not active until it answers the probe (a dead or misconfigured llama-server never receives user jobs)
+      c.ok = false;
+      c.probe = { id: `${PROBE_PREFIX}${randomId(9)}`, at: Date.now(), out: 0 };
       this.persist(c);
       this.send(c, { t: 'registered', workerId: c.workerId, credit: await this.creditOf(c.acct), heartbeatMs: Math.min(HEARTBEAT.intervalMs, Math.floor(this.hbTimeout / 3)) });
-      this.pump();
+      this.send(c, {
+        t: 'job', id: c.probe.id, messages: [{ role: 'user', content: 'Reply with OK.' }],
+        params: { max_tokens: 2, temperature: 0, reasoning: false }, continue: false,
+      });
       this.broadcastQueue();
       this.ensureAlarm();
       return;
     }
     if (!c.spec || !c.acct) return this.send(c, { t: 'error', code: 'not_registered', message: 'register first' });
+    if (c.probe && m.id === c.probe.id) return this.onProbe(c, m);
     const now = Date.now();
     switch (m.t) {
       case 'hb': {
         const wasOk = c.ok;
         const from = c.hbAt;
         c.hbAt = now;
-        c.ok = m.ok !== false;
+        c.ok = m.ok !== false && !c.probe;
         this.persist(c);
         if (wasOk) this.send(c, { t: 'credit', credit: await this.credit(c.acct, { op: 'time', memGiB: c.memGiB, from }) });
         if (c.ok) this.pump();
@@ -642,12 +706,13 @@ export class PoolDO extends DurableObject<Env> {
         const tc = checkToolDeltas(m.tc);
         if (!cc && !rr && !tc) return;
         j.lastOut = now;
+        j.firstOut ??= now;
         j.content += cc;
         const tb = tc ? bytesOf(JSON.stringify(tc)) : 0;
         j.reasoningBytes += bytesOf(rr);
         j.toolBytes += tb;
         j.outBytes += bytesOf(cc) + bytesOf(rr) + tb;
-        this.send(j.client, { t: 'delta', id: j.cid, ...(cc ? { c: cc } : {}), ...(rr ? { r: rr } : {}), ...(tc ? { tc } : {}) });
+        if (!this.relay(j, cc, rr, tc, now)) return this.slowClient(j);
         if (j.outBytes > LIMITS.maxOutputBytes) {
           this.send(c, { t: 'cancel', id: j.id });
           await this.finish(j, 'length', undefined);
@@ -713,6 +778,7 @@ export class PoolDO extends DurableObject<Env> {
     j.worker = w;
     j.attempts++;
     j.lastOut = now;
+    j.firstOut = undefined;
     w.active.add(j.id);
     const room = Math.max(64, w.spec!.ctx - Math.ceil(j.promptEst * 0.8) - estimateTokens(j.content));
     const params: GenParams = { ...j.params, max_tokens: Math.min(j.params.max_tokens ?? LIMITS.defaultMaxTokens, room) };
@@ -749,7 +815,9 @@ export class PoolDO extends DurableObject<Env> {
       j.reasoningBytes = 0;
       j.toolBytes = 0;
       j.outBytes = 0;
-    }
+      j.pend = null;
+      j.pendBytes = 0;
+    } else this.flush(j, true);
     j.lastOut = Date.now();
     this.sched.requeueFront(j);
     this.send(j.client, { t: 'requeued', id: j.cid, reset });
@@ -763,6 +831,83 @@ export class PoolDO extends DurableObject<Env> {
     // release the text right away
     j.content = '';
     j.messages = [];
+    j.pend = null;
+    j.pendBytes = 0;
+  }
+
+  /** the client stopped reading: cut the job off (the worker is paid for what it generated) */
+  private async slowClient(j: Job): Promise<void> {
+    const client = j.client;
+    const cid = j.cid;
+    await this.cancelJob(j, false);
+    this.send(client, { t: 'error', id: cid, code: 'slow_client', message: 'the client did not read the stream in time' });
+    this.broadcastQueue();
+  }
+
+  /** send a delta to the client, or hold it back when the client is behind; false: the client stopped reading */
+  private relay(j: Job, c: string, r: string, tc: ToolCallDelta[] | undefined, now: number): boolean {
+    const frame = { t: 'delta' as const, id: j.cid, ...(c ? { c } : {}), ...(r ? { r } : {}), ...(tc ? { tc } : {}) };
+    if (!j.client.flow) {
+      this.send(j.client, frame);
+      return true;
+    }
+    const n = deltaBytes(c, r, tc);
+    if (!j.pend && j.sent - j.acked + n <= this.flowWindow) {
+      // the client's silence counts from the first unacknowledged byte
+      if (j.sent === j.acked) j.holdSince = now;
+      j.sent += n;
+      this.send(j.client, frame);
+      return true;
+    }
+    if (!j.pend) {
+      j.pend = { c: '', r: '', tc: [] };
+      // the wait starts now unless the client was already silent while output was in flight
+      if (j.sent === j.acked) j.holdSince = now;
+    }
+    const p = j.pend;
+    p.c += c;
+    p.r += r;
+    if (tc) p.tc.push(...tc);
+    j.pendBytes += n;
+    return now - j.holdSince <= this.flowStall;
+  }
+
+  /** send the held-back output as one delta once the client caught up (half the window free), or now (`force`) */
+  private flush(j: Job, force: boolean): void {
+    const p = j.pend;
+    if (!p) return;
+    if (!force && j.sent - j.acked > this.flowWindow / 2) return;
+    j.pend = null;
+    j.pendBytes = 0;
+    const tc = p.tc.length ? p.tc : undefined;
+    j.sent += deltaBytes(p.c, p.r, tc);
+    this.send(j.client, { t: 'delta', id: j.cid, ...(p.c ? { c: p.c } : {}), ...(p.r ? { r: p.r } : {}), ...(tc ? { tc } : {}) });
+  }
+
+  /** the worker's answer to its connection probe: any output -> active; an error or an empty answer -> disconnected */
+  private onProbe(c: Conn, m: Record<string, unknown>): void {
+    const pr = c.probe!;
+    if (m.t === 'delta') {
+      pr.out += deltaBytes(typeof m.c === 'string' ? m.c : '', typeof m.r === 'string' ? m.r : '');
+      return;
+    }
+    const u = isObj(m.usage) ? m.usage : {};
+    if (m.t === 'done' && (pr.out > 0 || (typeof u.completion_tokens === 'number' && u.completion_tokens > 0))) {
+      c.probe = undefined;
+      c.ok = true;
+      c.hbAt = Date.now();
+      this.persist(c);
+      this.send(c, { t: 'active' });
+      this.pump();
+      this.broadcastQueue();
+      return;
+    }
+    if (m.t === 'done' || m.t === 'error') this.probeFailed(c, 'the worker did not answer the connection probe');
+  }
+
+  private probeFailed(c: Conn, message: string): void {
+    this.send(c, { t: 'error', code: 'probe_failed', message });
+    this.close(c, 1011, 'probe failed');
   }
 
   /** usage the DO accepts: what the worker reports, capped by what the DO itself sent and relayed */
@@ -777,6 +922,8 @@ export class PoolDO extends DurableObject<Env> {
   private async finish(j: Job, finish: FinishReason, reported: Usage | undefined): Promise<void> {
     const w = j.worker;
     const usage = this.usageOf(j, reported);
+    this.flush(j, true);
+    const earned = workerEarn(usage, measuredTps(usage.completion_tokens, j.firstOut, j.lastOut));
     this.drop(j);
     const amount = tokenCredit(usage);
     let charged = 0;
@@ -787,9 +934,9 @@ export class PoolDO extends DurableObject<Env> {
     } else {
       info = await this.creditOf(j.acct);
     }
-    // the worker earns for work done for OTHER accounts
-    if (w && w.acct && w.acct !== j.acct && amount > 0) {
-      this.pushCredit(w.acct, await this.credit(w.acct, { op: 'earn', amount }));
+    // the worker earns for work done for OTHER accounts (token formula x the speed measured here)
+    if (w && w.acct && w.acct !== j.acct && earned > 0) {
+      this.pushCredit(w.acct, await this.credit(w.acct, { op: 'earn', amount: earned }));
     }
     this.send(j.client, { t: 'done', id: j.cid, finish, usage, charged, credit: info });
     if (j.lane === 'priority') this.pushCredit(j.acct, info);
@@ -804,10 +951,11 @@ export class PoolDO extends DurableObject<Env> {
       // the client is gone: still pay the worker for what it generated
       const w = j.worker;
       const usage = this.usageOf(j, undefined);
+      const earned = workerEarn(usage, measuredTps(usage.completion_tokens, j.firstOut, j.lastOut));
       this.drop(j);
       const amount = tokenCredit(usage);
       if (j.lane === 'priority' && amount > 0) await this.credit(j.acct, { op: 'spend', amount });
-      if (w.acct && w.acct !== j.acct && amount > 0) this.pushCredit(w.acct, await this.credit(w.acct, { op: 'earn', amount }));
+      if (w.acct && w.acct !== j.acct && earned > 0) this.pushCredit(w.acct, await this.credit(w.acct, { op: 'earn', amount: earned }));
       this.pump();
       return;
     }
@@ -839,13 +987,18 @@ export class PoolDO extends DurableObject<Env> {
     this.alarmAt = 0;
     const now = Date.now();
     for (const w of this.workers()) {
+      if (w.probe && now - w.probe.at > this.probeTimeout) {
+        this.probeFailed(w, 'the worker did not answer the connection probe in time');
+        continue;
+      }
       if (now - w.hbAt > this.hbTimeout) {
         this.send(w, { t: 'error', code: 'heartbeat_timeout', message: 'no heartbeat' });
         this.close(w, 1011, 'heartbeat timeout');
       }
     }
     for (const j of [...this.jobs.values()]) {
-      if (j.worker && now - j.lastOut > this.stallMs) this.workerLost(j);
+      if (j.pend && now - j.holdSince > this.flowStall) await this.slowClient(j);
+      else if (j.worker && now - j.lastOut > this.stallMs) this.workerLost(j);
     }
     for (const j of this.sched.expire(now, LIMITS.queueTtlMs)) {
       this.drop(j);

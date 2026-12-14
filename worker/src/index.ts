@@ -41,6 +41,11 @@ export interface Env {
   /** "owner/repo" whose GitHub Releases carry the launcher binaries (.github/workflows/release.yml) */
   RELEASE_REPO?: string;
   STALL_MS?: string;
+  /** connection probe deadline after a worker registers (ms) */
+  PROBE_TIMEOUT_MS?: string;
+  /** flow control towards acknowledging clients (bytes) */
+  FLOW_WINDOW_BYTES?: string;
+  FLOW_STALL_MS?: string;
 }
 
 const SECURITY_HEADERS: Record<string, string> = {

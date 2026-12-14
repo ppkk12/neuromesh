@@ -1,16 +1,23 @@
 /**
- * NeuroMesh v2 web UI: chat with the DeepSeek pool (WSS via the Durable Object), local history (IndexedDB),
- * presets / character cards, credit card with PC <-> phone link codes, and the Contribute page.
+ * NeuroMesh v2 web UI: chat with the DeepSeek pool (WSS via the Durable Object), local history (IndexedDB) with JSON
+ * backup, presets / character cards, collapsible reasoning, credit card with PC <-> phone link codes, and the
+ * Contribute page. Japanese / English (i18n.ts), light / dark (theme.ts). When the pool has no workers the chat can
+ * go to the user's own OpenAI-compatible API (byok.ts) straight from this browser.
  * Conversations stay in this browser; the pool only relays them while a job runs.
  */
 import { MODEL_LABEL } from '../pool/constants.js';
 import { PoolClient, PoolError, poolWsUrl } from '../pool/client.js';
 import { formatLinkCode, linkCodeFromHash, normalizeLinkCode } from '../pool/linkcode.js';
 import { type ChatMessage, type CreditInfo, CREDIT_TOKEN_RE, newCreditToken } from '../pool/protocol.js';
+import { BackupError, backupFileName, makeBackup, parseBackup } from './backup.js';
+import { ByokError, byokChat, forgetByok, loadByok, saveByok, useByok, validBase } from './byok.js';
 import { cardSystemPrompt, macros, parseCharCard } from './charcard.js';
 import { type Os, commandsFor, detectOs, launcherAssets, oneLiner } from './commands.js';
 import { renderMarkdown } from './markdown.js';
+import { type Key, type Lang, applyI18n, initLang, lang, setLang, t } from './i18n.js';
 import { renderQr } from './qr.js';
+import { type ThemePref, applyTheme, setThemePref, themePref, watchSystemTheme } from './theme.js';
+import { displayParts, splitThink } from './think.js';
 import {
   type Conversation,
   type Msg,
@@ -21,6 +28,7 @@ import {
   listPresets,
   saveConversation,
   savePreset,
+  saveConversations,
   uid,
   wipeConversations,
 } from './store.js';
@@ -93,9 +101,9 @@ function renderCredit(): void {
   const card = $('credit-card');
   card.replaceChildren();
   const top = el('div', 'cr-top');
-  top.append(el('span', 'cr-bal', c ? c.balance.toFixed(2) : '–'), el('span', `cr-tier${c?.priority ? ' is-priority' : ''}`, c ? (c.priority ? '優先キュー' : '無料キュー') : '…'));
-  const sub = el('div', 'cr-sub', c ? `クレジット（${c.tierName}）· GPU を貸すと貯まり、質問が優先されます` : '接続中…');
-  const sync = el('button', 'btn btn-secondary btn-block', 'PC ↔ スマホ同期（QR / コード）');
+  top.append(el('span', 'cr-bal', c ? c.balance.toFixed(2) : '–'), el('span', `cr-tier${c?.priority ? ' is-priority' : ''}`, c ? (c.priority ? t('credit.priority') : t('credit.free')) : '…'));
+  const sub = el('div', 'cr-sub', c ? t('credit.sub', { tier: c.tierName }) : t('credit.connecting'));
+  const sync = el('button', 'btn btn-secondary btn-block', t('credit.sync'));
   sync.type = 'button';
   sync.onclick = () => openSync();
   card.append(top, sub, sync);
@@ -131,26 +139,34 @@ function renderStats(): void {
   pill.classList.toggle('is-live', !!s && s.workers > 0);
   pill.classList.toggle('is-warn', !!s && s.workers === 0);
   pill.classList.toggle('is-error', !s);
-  $('pill-text').textContent = s ? `ワーカー ${s.workers} · 待機 ${s.queue.priority + s.queue.free}` : 'オフライン';
+  $('pill-text').textContent = s ? t('pill.text', { w: s.workers, q: s.queue.priority + s.queue.free }) : t('pill.offline');
   $('st-workers').textContent = s ? String(s.workers) : '–';
   $('st-queue').textContent = s ? String(s.queue.priority + s.queue.free) : '–';
   $('no-workers').hidden = !s || s.workers > 0;
+  // with no workers, point to the BYOK fallback (or say it is in use)
+  const byok = useByok(loadByok(), 0);
+  $('nw-byok').textContent = byok ? t('nw.byokOn') : t('nw.byok');
+  $('nw-settings').hidden = byok;
   if (!$('contribute-mode').hidden) renderContributeStats();
 }
 
 // ---- conversations -------------------------------------------------------------------------------------------------
 const presetOf = (id: string): Preset => state.presets.find((p) => p.id === id) ?? state.presets[0]!;
 
+/** a conversation without a title yet shows "New chat" in the UI language (older saves used the Japanese label) */
+const untitled = (title: string): boolean => title === '' || title === '新しい会話' || title === 'New chat';
+const titleOf = (c: Conversation): string => (untitled(c.title) ? t('history.newTitle') : c.title);
+
 function newConversation(): Conversation {
   const p = presetOf(state.presetId);
-  const c: Conversation = { id: uid(), title: '新しい会話', presetId: p.id, messages: [], updatedAt: Date.now() };
+  const c: Conversation = { id: uid(), title: '', presetId: p.id, messages: [], updatedAt: Date.now() };
   if (p.greeting) c.messages.push({ id: uid(), role: 'assistant', content: p.greeting });
   return c;
 }
 
 async function persist(c: Conversation): Promise<void> {
   c.updatedAt = Date.now();
-  if (c.title === '新しい会話') {
+  if (untitled(c.title)) {
     const first = c.messages.find((m) => m.role === 'user');
     if (first) c.title = first.content.replace(/\s+/g, ' ').slice(0, 40);
   }
@@ -164,11 +180,11 @@ async function persist(c: Conversation): Promise<void> {
 function renderConvList(): void {
   const ul = $('conv-list');
   ul.replaceChildren();
-  if (!state.convs.length) ul.append(el('li', 'empty-note', 'まだ会話はありません'));
+  if (!state.convs.length) ul.append(el('li', 'empty-note', t('history.empty')));
   for (const c of state.convs) {
     const li = el('li', 'conv-item');
     if (state.current?.id === c.id) li.setAttribute('aria-current', 'true');
-    const open = el('button', 'conv-open', c.title);
+    const open = el('button', 'conv-open', titleOf(c));
     open.type = 'button';
     open.onclick = () => {
       select(c);
@@ -176,7 +192,7 @@ function renderConvList(): void {
     };
     const del = el('button', 'icon-btn conv-del', '×');
     del.type = 'button';
-    del.setAttribute('aria-label', `「${c.title}」を削除`);
+    del.setAttribute('aria-label', t('history.delete', { title: titleOf(c) }));
     del.onclick = async () => {
       await deleteConversation(c.id);
       state.convs = state.convs.filter((x) => x.id !== c.id);
@@ -198,7 +214,12 @@ function select(c: Conversation): void {
 }
 
 // ---- chat rendering ---------------------------------------------------------------------------------------------------
-const nodes = new Map<string, { root: HTMLElement; body: HTMLElement; reasoning: HTMLElement; meta: HTMLElement }>();
+interface Node { root: HTMLElement; body: HTMLElement; reasoning: HTMLDetailsElement; summary: HTMLElement; thought: HTMLElement; meta: HTMLElement }
+const nodes = new Map<string, Node>();
+/** reasoning panels the user opened (kept across re-renders; closed by default) */
+const openThoughts = new Set<string>();
+/** the message being generated right now */
+let streamingId: string | null = null;
 
 function renderChat(): void {
   const c = state.current!;
@@ -209,17 +230,39 @@ function renderChat(): void {
   c.messages.forEach((m, i) => view.append(messageNode(c, m, i)));
 }
 
+/** the reasoning fold: compact "Thinking…" while it streams, "Thought process · N chars" after; click to open */
+function paintThought(n: Node, m: Msg): ReturnType<typeof displayParts> {
+  const parts = displayParts(m.content, m.reasoning, streamingId === m.id);
+  n.reasoning.hidden = !parts.reasoning && !parts.thinking;
+  n.reasoning.classList.toggle('is-live', parts.thinking);
+  n.summary.replaceChildren(
+    el('span', 'think-label', parts.thinking ? t('think.live') : t('think.done')),
+    ...(parts.reasoning ? [el('span', 'think-count', t('think.chars', { n: parts.reasoning.length }))] : []),
+  );
+  n.thought.textContent = parts.reasoning;
+  return parts;
+}
+
 function messageNode(c: Conversation, m: Msg, i: number): HTMLElement {
   const root = el('div', `msg ${m.role === 'user' ? 'msg-user' : 'msg-ai'}`);
   root.dataset.id = m.id;
   const reasoning = el('details', 'reasoning');
-  reasoning.append(el('summary', '', '思考'), el('div'));
-  reasoning.hidden = !m.reasoning;
-  if (m.reasoning) (reasoning.lastChild as HTMLElement).textContent = m.reasoning;
+  const summary = el('summary');
+  const thought = el('div', 'thought');
+  reasoning.append(summary, thought);
+  reasoning.open = openThoughts.has(m.id);
   const body = el('div', 'msg-body');
-  if (m.role === 'assistant') renderMarkdown(body, m.content);
-  else body.textContent = m.content;
   const meta = el('span', 'msg-meta');
+  const n: Node = { root, body, reasoning, summary, thought, meta };
+  reasoning.addEventListener('toggle', () => {
+    if (reasoning.open) openThoughts.add(m.id);
+    else openThoughts.delete(m.id);
+  });
+  if (m.role === 'assistant') renderMarkdown(body, paintThought(n, m).content);
+  else {
+    reasoning.hidden = true;
+    body.textContent = m.content;
+  }
   const actions = el('div', 'msg-actions');
   const act = (label: string, f: () => void) => {
     const b = el('button', 'act', label);
@@ -228,15 +271,15 @@ function messageNode(c: Conversation, m: Msg, i: number): HTMLElement {
     actions.append(b);
   };
   const busy = () => state.gen !== null;
-  act('コピー', () => void navigator.clipboard?.writeText(m.content));
-  act('編集', () => !busy() && editMessage(c, m, root, body));
+  act(t('copy'), () => void navigator.clipboard?.writeText(m.role === 'assistant' ? splitThink(m.content).content : m.content));
+  act(t('msg.edit'), () => !busy() && editMessage(c, m, root, body));
   if (m.role === 'assistant') {
-    act('リロール', () => !busy() && void reroll(c, i));
-    act('続きを生成', () => !busy() && void generate(c, m, true));
+    act(t('msg.reroll'), () => !busy() && void reroll(c, i));
+    act(t('msg.continue'), () => !busy() && void generate(c, m, true));
   }
   actions.append(meta);
   root.append(reasoning, body, actions);
-  nodes.set(m.id, { root, body, reasoning, meta });
+  nodes.set(m.id, n);
   return root;
 }
 
@@ -244,9 +287,9 @@ function editMessage(c: Conversation, m: Msg, root: HTMLElement, body: HTMLEleme
   const box = el('textarea', 'edit-box');
   box.value = m.content;
   const row = el('div', 'row gap');
-  const save = el('button', 'btn btn-primary', m.role === 'user' ? '保存して再生成' : '保存');
-  const saveCont = el('button', 'btn btn-secondary', '保存して続きを生成');
-  const cancel = el('button', 'btn btn-ghost', 'キャンセル');
+  const save = el('button', 'btn btn-primary', m.role === 'user' ? t('msg.saveRegen') : t('save'));
+  const saveCont = el('button', 'btn btn-secondary', t('msg.saveContinue'));
+  const cancel = el('button', 'btn btn-ghost', t('cancel'));
   for (const b of [save, saveCont, cancel]) b.type = 'button';
   row.append(save, ...(m.role === 'assistant' ? [saveCont] : []), cancel);
   body.replaceWith(box);
@@ -292,9 +335,7 @@ function paint(m: Msg): void {
     raf = 0;
     const n = nodes.get(m.id);
     if (!n) return;
-    renderMarkdown(n.body, m.content);
-    n.reasoning.hidden = !m.reasoning;
-    (n.reasoning.lastChild as HTMLElement).textContent = m.reasoning ?? '';
+    renderMarkdown(n.body, paintThought(n, m).content);
     const sc = $('chat-scroll');
     if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
   });
@@ -312,6 +353,8 @@ function setGenerating(on: boolean): void {
 /**
  * Generate into `target` (an assistant message of `c`). cont: continue its current text (edit & continue / continue).
  * The request is the preset's system prompt + every message before `target` (+ target itself when continuing).
+ * Earlier reasoning is never sent back (only the visible answers). It goes to the pool, or to the user's own API when
+ * that is configured and the pool has no workers (or the user chose "always").
  */
 async function generate(c: Conversation, target: Msg, cont: boolean): Promise<void> {
   if (state.gen) return;
@@ -320,7 +363,7 @@ async function generate(c: Conversation, target: Msg, cont: boolean): Promise<vo
   const history = c.messages.slice(0, i).filter((m) => m.content.trim() !== '');
   const msgs: ChatMessage[] = [];
   if (p.system.trim()) msgs.push({ role: 'system', content: macros(p.system, p.name, 'User') });
-  for (const m of history) msgs.push({ role: m.role, content: m.content });
+  for (const m of history) msgs.push({ role: m.role, content: m.role === 'assistant' ? splitThink(m.content).content : m.content });
   if (cont) msgs.push({ role: 'assistant', content: target.content });
   const base = cont ? target.content : '';
   if (!cont) {
@@ -328,35 +371,51 @@ async function generate(c: Conversation, target: Msg, cont: boolean): Promise<vo
     target.reasoning = '';
   }
   target.partial = false;
+  streamingId = target.id;
   const n = nodes.get(target.id);
   n?.root.classList.add('is-streaming');
   n?.root.querySelector('.msg-error')?.remove();
   setGenerating(true);
-  setStatus('送信中…');
-  const job = pool.chat(msgs, { temperature: p.temperature, max_tokens: p.maxTokens, reasoning: p.reasoning }, {
-    onQueued(lane, pos, workers) {
-      setStatus(`${lane === 'priority' ? '優先' : '無料'}キュー ${pos} 番目${workers === 0 ? ' · ワーカー 0 台（参加を待っています）' : ''}`);
-    },
-    onStart: () => setStatus('生成中…'),
-    onDelta(cc, rr) {
-      target.content += cc;
-      if (rr) target.reasoning = (target.reasoning ?? '') + rr;
-      paint(target);
-    },
-    onRequeued(reset) {
-      if (reset) {
-        target.content = base;
-        target.reasoning = '';
-        paint(target);
-      }
-      setStatus('ワーカーが切断されました — 別のワーカーで続きから再開します');
-    },
-  }, { continue: cont });
-  state.gen = { cancel: job.cancel, convId: c.id };
+  setStatus(t('status.sending'));
+  const onDelta = (cc: string, rr: string) => {
+    target.content += cc;
+    if (rr) target.reasoning = (target.reasoning ?? '') + rr;
+    paint(target);
+  };
+  const params = { temperature: p.temperature, max_tokens: p.maxTokens, reasoning: p.reasoning };
+  const byok = loadByok();
+  const viaByok = useByok(byok, state.stats ? state.stats.workers : null);
+  let meta = '';
   try {
-    const r = await job.done;
-    if (r.finish === 'cancelled') target.partial = true;
-    const meta = `${r.usage.completion_tokens} tok${r.charged ? ` · −${r.charged.toFixed(2)} cr` : ''}${r.finish === 'length' ? ' · 上限で停止' : r.finish === 'cancelled' ? ' · 停止' : ''}`;
+    if (viaByok) {
+      const ac = new AbortController();
+      state.gen = { cancel: () => ac.abort(), convId: c.id };
+      setStatus(t('status.byok'));
+      const r = await byokChat(byok!, msgs, params, onDelta, ac.signal);
+      if (r.finish === 'cancelled') target.partial = true;
+      meta = `${r.completionTokens ?? '–'} tok · ${t('meta.byok')}${r.finish === 'length' ? ` · ${t('meta.limit')}` : r.finish === 'cancelled' ? ` · ${t('meta.stopped')}` : ''}`;
+    } else {
+      const job = pool.chat(msgs, params, {
+        onQueued(lane, pos, workers) {
+          setStatus(t('status.queue', { lane: t(lane === 'priority' ? 'lane.priority' : 'lane.free'), pos }) + (workers === 0 ? t('status.queueNoWorkers') : ''));
+        },
+        onStart: () => setStatus(t('status.generating')),
+        onDelta,
+        onRequeued(reset) {
+          if (reset) {
+            target.content = base;
+            target.reasoning = '';
+            paint(target);
+          }
+          setStatus(t('status.requeued'));
+        },
+      }, { continue: cont });
+      state.gen = { cancel: job.cancel, convId: c.id };
+      const r = await job.done;
+      if (r.finish === 'cancelled') target.partial = true;
+      meta = `${r.usage.completion_tokens} tok${r.charged ? ` · −${r.charged.toFixed(2)} cr` : ''}${r.finish === 'length' ? ` · ${t('meta.limit')}` : r.finish === 'cancelled' ? ` · ${t('meta.stopped')}` : ''}`;
+    }
+    finishMessage(target);
     setStatus('');
     state.gen = null;
     await persist(c);
@@ -367,7 +426,8 @@ async function generate(c: Conversation, target: Msg, cont: boolean): Promise<vo
   } catch (e) {
     state.gen = null;
     target.partial = true;
-    const msg = e instanceof PoolError ? errorText(e) : 'エラーが発生しました';
+    finishMessage(target);
+    const msg = e instanceof PoolError ? errorText(e) : e instanceof ByokError ? t('err.byok', { detail: e.message }) : t('err.generic');
     setStatus('');
     await persist(c);
     if (state.current === c) {
@@ -380,15 +440,22 @@ async function generate(c: Conversation, target: Msg, cont: boolean): Promise<vo
   }
 }
 
+/** generation ended: inline <think> reasoning moves to the reasoning field, so the history holds clean answers */
+function finishMessage(m: Msg): void {
+  streamingId = null;
+  const s = splitThink(m.content);
+  if (s.reasoning || s.thinking) {
+    m.reasoning = [m.reasoning ?? '', s.reasoning].filter(Boolean).join('\n\n');
+    m.content = s.content;
+  }
+}
+
 function errorText(e: PoolError): string {
   switch (e.code) {
-    case 'rate_limited': return '無料キューのレート制限です。少し待つか、GPU を貸してクレジットを貯めると優先キューを使えます。';
-    case 'too_many_jobs': return '同時に実行できる生成数の上限です。前の生成が終わるのを待ってください。';
-    case 'queue_full': return 'キューが満杯です。しばらくしてから再試行してください。';
-    case 'queue_timeout': return '待機時間内にワーカーが空きませんでした。再試行してください。';
-    case 'too_long': return `会話が長すぎます（${e.message}）。新しい会話にするか古いメッセージを消してください。`;
-    case 'worker_lost': return 'ワーカーが続けて切断されました。リロールで再試行できます。';
-    case 'disconnected': case 'connect_failed': case 'connect_timeout': return 'プールに接続できませんでした。通信を確認して再試行してください。';
+    case 'rate_limited': case 'too_many_jobs': case 'queue_full': case 'queue_timeout': case 'worker_lost': case 'slow_client':
+      return t(`err.${e.code}` as Key);
+    case 'too_long': return t('err.too_long', { detail: e.message });
+    case 'disconnected': case 'connect_failed': case 'connect_timeout': return t('err.network');
     default: return `${e.code}: ${e.message}`;
   }
 }
@@ -414,7 +481,7 @@ function renderPresetChip(): void {
     img.alt = '';
     chip.append(img);
   }
-  const b = el('button', 'link-btn', `${p.name}${p.reasoning ? ' · 推論 ON' : ''} · temp ${p.temperature}`);
+  const b = el('button', 'link-btn', `${p.name}${p.reasoning ? ` · ${t('preset.chipReasoning')}` : ''} · temp ${p.temperature}`);
   b.type = 'button';
   b.onclick = () => openSettings();
   chip.append(b);
@@ -438,10 +505,35 @@ function fillSettings(): void {
   $<HTMLButtonElement>('preset-delete').disabled = !!p.builtin;
 }
 
-function openSettings(): void {
+function fillAppearance(): void {
+  const pref = themePref();
+  for (const b of document.querySelectorAll<HTMLElement>('#theme-seg [data-theme-pref]')) b.setAttribute('aria-checked', String(b.dataset.themePref === pref));
+  for (const b of document.querySelectorAll<HTMLElement>('#theme-seg [data-theme-pref]')) b.setAttribute('aria-selected', String(b.dataset.themePref === pref));
+  for (const b of document.querySelectorAll<HTMLElement>('#lang-seg [data-lang]')) {
+    b.setAttribute('aria-checked', String(b.dataset.lang === lang()));
+    b.setAttribute('aria-selected', String(b.dataset.lang === lang()));
+  }
+}
+
+function fillByok(): void {
+  const c = loadByok();
+  $<HTMLInputElement>('byok-base').value = c?.base ?? '';
+  $<HTMLInputElement>('byok-key').value = c?.key ?? '';
+  $<HTMLInputElement>('byok-model').value = c?.model ?? '';
+  $<HTMLSelectElement>('byok-mode').value = c?.mode ?? 'auto';
+  $('byok-msg').textContent = '';
+}
+
+function openSettings(focus?: 'byok'): void {
   fillSettings();
+  fillAppearance();
+  fillByok();
   $('settings-msg').textContent = '';
   $<HTMLDialogElement>('settings').showModal();
+  if (focus === 'byok') {
+    $('byok').scrollIntoView({ block: 'start' });
+    $('byok-base').focus();
+  }
 }
 
 function usePreset(id: string): void {
@@ -471,7 +563,7 @@ function readSettings(p: Preset): Preset {
 }
 
 async function reloadPresets(): Promise<void> {
-  state.presets = await listPresets();
+  state.presets = await listPresets(lang());
   if (!state.presets.some((p) => p.id === state.presetId)) state.presetId = 'general';
 }
 
@@ -502,11 +594,11 @@ function wireSettings(): void {
     await reloadPresets();
     usePreset(p.id);
     fillSettings();
-    $('settings-msg').textContent = '保存しました（この端末の IndexedDB）';
+    $('settings-msg').textContent = t('preset.saved');
   };
   $('preset-new').onclick = async () => {
     const p = { ...readSettings(presetOf(state.presetId)), id: uid(), builtin: false };
-    p.name = `${p.name}（コピー）`;
+    p.name = `${p.name}${t('preset.copySuffix')}`;
     await savePreset(p);
     await reloadPresets();
     usePreset(p.id);
@@ -536,10 +628,39 @@ function wireSettings(): void {
       await reloadPresets();
       usePreset(p.id);
       fillSettings();
-      $('settings-msg').textContent = `キャラクター「${card.name}」を読み込みました`;
+      $('settings-msg').textContent = t('preset.cardLoaded', { name: card.name });
     } catch (err) {
-      $('settings-msg').textContent = `読み込めませんでした: ${err instanceof Error ? err.message : String(err)}`;
+      $('settings-msg').textContent = t('preset.cardFailed', { detail: err instanceof Error ? err.message : String(err) });
     }
+  };
+  for (const b of document.querySelectorAll<HTMLElement>('#theme-seg [data-theme-pref]')) {
+    b.onclick = () => {
+      setThemePref(b.dataset.themePref as ThemePref);
+      fillAppearance();
+    };
+  }
+  for (const b of document.querySelectorAll<HTMLElement>('#lang-seg [data-lang]')) {
+    b.onclick = () => {
+      switchLang(b.dataset.lang as Lang);
+      fillSettings();
+      fillAppearance();
+    };
+  }
+  $('byok-save').onclick = () => {
+    const base = $<HTMLInputElement>('byok-base').value.trim();
+    if (!validBase(base)) {
+      $('byok-msg').textContent = t('byok.badUrl');
+      return;
+    }
+    saveByok({ base, key: $<HTMLInputElement>('byok-key').value.trim(), model: $<HTMLInputElement>('byok-model').value.trim(), mode: $<HTMLSelectElement>('byok-mode').value as 'auto' | 'always' | 'off' });
+    $('byok-msg').textContent = t('byok.saved');
+    renderStats();
+  };
+  $('byok-forget').onclick = () => {
+    forgetByok();
+    fillByok();
+    $('byok-msg').textContent = t('byok.forgotten');
+    renderStats();
   };
 }
 
@@ -562,16 +683,16 @@ async function makeLink(): Promise<void> {
   const r = await api('/api/link', { method: 'POST', body: '{}' });
   const j = (await r.json()) as { code?: string; expiresAt?: number; error?: { message: string } };
   if (!r.ok || !j.code) {
-    $('sync-msg').textContent = j.error?.message ?? 'コードを発行できませんでした';
+    $('sync-msg').textContent = j.error?.message ?? t('sync.makeFailed');
     return;
   }
   const url = `${location.origin}/#link=${j.code}`;
-  await renderQr($('sync-qr'), url, 'リンク用 QR コード');
+  await renderQr($('sync-qr'), url, t('sync.qrAlt'));
   $('sync-code').textContent = j.code;
   clearInterval(syncTimer);
   const tick = () => {
     const s = Math.max(0, Math.round((j.expiresAt! - Date.now()) / 1000));
-    $('sync-exp').textContent = s > 0 ? `スマホのカメラで QR を読み取るか、コードを入力してください（残り ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}）` : '期限切れです。もう一度発行してください。';
+    $('sync-exp').textContent = s > 0 ? t('sync.left', { t: `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` }) : t('sync.expired');
     if (s <= 0) {
       clearInterval(syncTimer);
       $('sync-qr').replaceChildren();
@@ -585,18 +706,18 @@ async function makeLink(): Promise<void> {
 async function redeem(code: string): Promise<boolean> {
   const c = normalizeLinkCode(code);
   if (!c) {
-    $('sync-msg').textContent = 'コードは 8 文字（XXXX-XXXX）です';
+    $('sync-msg').textContent = t('sync.badCode');
     return false;
   }
   const r = await api('/api/link/redeem', { method: 'POST', body: JSON.stringify({ code: c }) });
   const j = (await r.json()) as CreditInfo & { error?: { message: string } };
   if (!r.ok) {
-    $('sync-msg').textContent = j.error?.message ?? 'リンクできませんでした';
+    $('sync-msg').textContent = j.error?.message ?? t('sync.redeemFailed');
     return false;
   }
   state.credit = j;
   renderCredit();
-  $('sync-msg').textContent = `リンクしました。クレジット ${j.balance.toFixed(2)} を共有しています。`;
+  $('sync-msg').textContent = t('sync.linked', { b: j.balance.toFixed(2) });
   return true;
 }
 
@@ -608,7 +729,7 @@ async function scanQr(): Promise<void> {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
   } catch {
-    $('sync-msg').textContent = 'カメラを使えませんでした。コードを入力してください。';
+    $('sync-msg').textContent = t('sync.noCamera');
     return;
   }
   video.srcObject = stream;
@@ -636,7 +757,7 @@ async function scanQr(): Promise<void> {
         if (code) {
           $<HTMLInputElement>('sync-input').value = formatLinkCode(code);
           await redeem(code);
-        } else $('sync-msg').textContent = 'NeuroMesh のリンク QR ではありません';
+        } else $('sync-msg').textContent = t('sync.notOurs');
         return;
       }
     } catch {
@@ -655,12 +776,12 @@ function wireSync(): void {
   $('sync-scan').hidden = !('BarcodeDetector' in window) || !navigator.mediaDevices;
   $('sync-scan').onclick = () => void scanQr();
   $('sync-unlink').onclick = async () => {
-    if (!confirm('この端末のリンクを解除しますか？（この端末は空の新しいクレジットに戻ります）')) return;
+    if (!confirm(t('sync.unlinkConfirm'))) return;
     const r = await api('/api/link/unlink', { method: 'POST', body: '{}' });
     if (r.ok) {
       state.credit = (await r.json()) as CreditInfo;
       renderCredit();
-      $('sync-msg').textContent = 'リンクを解除しました';
+      $('sync-msg').textContent = t('sync.unlinked');
     }
   };
   $<HTMLDialogElement>('sync').addEventListener('close', () => clearInterval(syncTimer));
@@ -673,17 +794,17 @@ async function linkFromHash(): Promise<void> {
   history.replaceState(null, '', location.pathname + location.search);
   openSync('enter');
   $<HTMLInputElement>('sync-input').value = formatLinkCode(code);
-  if (confirm(`リンクコード ${formatLinkCode(code)} でこの端末を PC のクレジットにリンクしますか？`)) await redeem(code);
+  if (confirm(t('sync.confirm', { code: formatLinkCode(code) }))) await redeem(code);
 }
 
 // ---- contribute page -------------------------------------------------------------------------------------------------
 function cmdBox(text: string): HTMLElement {
   const d = el('div', 'cmd', text);
-  const b = el('button', 'btn', 'コピー');
+  const b = el('button', 'btn', t('copy'));
   b.type = 'button';
   b.onclick = () => void navigator.clipboard?.writeText(text).then(() => {
-    b.textContent = 'コピー済み';
-    setTimeout(() => (b.textContent = 'コピー'), 1200);
+    b.textContent = t('copied');
+    setTimeout(() => (b.textContent = t('copy')), 1200);
   });
   d.append(b);
   return d;
@@ -700,16 +821,12 @@ function renderContributeStats(): void {
     d.append(el('dt', '', k), el('dd', '', v));
     kv.append(d);
   };
-  item('オンラインワーカー', s ? String(s.workers) : '–');
-  item('生成スロット', s ? `${s.busy}/${s.slots}` : '–');
-  item('提供メモリ', s ? `${s.memGiB} GiB` : '–');
-  item('待機（優先/無料）', s ? `${s.queue.priority}/${s.queue.free}` : '–');
+  item(t('c.kvWorkers'), s ? String(s.workers) : '–');
+  item(t('c.kvSlots'), s ? `${s.busy}/${s.slots}` : '–');
+  item(t('c.kvMem'), s ? `${s.memGiB} GiB` : '–');
+  item(t('c.kvQueue'), s ? `${s.queue.priority}/${s.queue.free}` : '–');
   statsBox.append(kv);
-  if (s && s.workers === 0) {
-    statsBox.append(el('div', 'warn-box',
-      'いまプールにワーカーがいません。チャットの質問はキューで待機し、最初のワーカーが参加した時点で処理が始まります。' +
-      ' DeepSeek V4.1 Flash（IQ2_XXS）は本体 約 139 GB + Engram 110 GB（オンデマンド参照）。目安は VRAM + RAM の合計 160 GB 以上（例: 24 GB GPU + 192 GB RAM、または複数 PC を RPC で束ねる）。'));
-  }
+  if (s && s.workers === 0) statsBox.append(el('div', 'warn-box', t('c.empty')));
 }
 
 const OS_NAMES: Record<Os, string> = { windows: 'Windows', mac: 'macOS', linux: 'Linux' };
@@ -740,32 +857,32 @@ function renderContribute(): void {
     const assets = launcherAssets(state.os);
     const btns = el('div', 'start-buttons');
     assets.forEach((a, i) => {
-      const link = el('a', `btn ${i === 0 ? 'btn-primary' : 'btn-secondary'} btn-hero`, i === 0 ? `ワンクリックで始める（${a.label} 版ランチャー）` : `${a.label} 版`);
+      const link = el('a', `btn ${i === 0 ? 'btn-primary' : 'btn-secondary'} btn-hero`, i === 0 ? t('c.oneClick', { label: a.label }) : t('c.variant', { label: a.label }));
       link.href = `/download/${a.file}`;
       link.setAttribute('download', a.file);
       btns.append(link);
     });
     const steps = el('ol', 'start-steps');
-    const step = (t: string, d: string) => {
+    const step = (title: string, d: string) => {
       const li = el('li');
-      li.append(el('strong', '', t), document.createTextNode(d));
+      li.append(el('strong', '', title), document.createTextNode(d));
       steps.append(li);
     };
-    step('ランチャーを起動', 'GPU・メモリ・ディスクを自動診断し、最適なモードを提案します。');
-    step('ブラウザで「承認」', '開いたページのボタンを押すだけで、この PC があなたのクレジットに紐づきます。');
-    step('寝ている間に自動で稼ぐ', 'llama.cpp とモデルを自動取得。操作していない間だけ貸し、触れば即停止します。');
+    step(t('c.step1'), t('c.step1d'));
+    step(t('c.step2'), t('c.step2d'));
+    step(t('c.step3'), t('c.step3d'));
     const one = el('div');
     one.style.display = 'grid';
     one.style.gap = '8px';
     one.append(
-      el('h3', '', '警告なしで今すぐ起動（1 行コピペ）'),
-      el('p', 'field-hint', state.os === 'windows' ? 'PowerShell に貼り付けて Enter。ダウンロード警告なしで、ランチャーを入れて起動します。' : 'ターミナルに貼り付けて Enter。ランチャーを入れて起動します。'),
+      el('h3', '', t('c.oneLiner')),
+      el('p', 'field-hint', state.os === 'windows' ? t('c.oneLinerWin') : t('c.oneLinerNix')),
       cmdBox(oneLiner(state.os, location.origin)),
     );
     startBody.replaceChildren(
       osTabs(drawStart),
-      el('h2', '', `${OS_NAMES[state.os]} で GPU を貸してクレジットを貯める`),
-      el('p', 'field-hint', 'トークンのコピペもコマンドの知識も要りません。ローカルのダッシュボード（http://127.0.0.1:11435/ui）で、貸出 ON / OFF・スケジュール・スマホ同期・SillyTavern / Claude Code 連携までクリックで操作できます。'),
+      el('h2', '', t('c.title', { os: OS_NAMES[state.os] })),
+      el('p', 'field-hint', t('c.lead')),
       btns, steps, one,
     );
   };
@@ -774,7 +891,7 @@ function renderContribute(): void {
 
   // 2. pool status (zero-worker notice)
   const status = el('section', 'card');
-  status.append(el('h2', '', `${MODEL_LABEL} プール`));
+  status.append(el('h2', '', t('c.pool', { label: MODEL_LABEL })));
   statsBox = el('div');
   status.append(statsBox);
   renderContributeStats();
@@ -782,16 +899,16 @@ function renderContribute(): void {
   // 3. manual setup for experts (token, llama-server, RPC)
   const adv = el('section', 'card');
   const det = el('details', 'advanced');
-  det.append(el('summary', '', '上級者向け: 手動セットアップ（既存の llama-server・RPC・トークン）'));
-  det.append(el('p', '', 'ワーカーはこのトークンでクレジットを貯めます（貸出時間 × 提供メモリ + 処理トークン数、サーバー側で計算）。下のコマンドに埋め込み済みです。他人に見せないでください。'));
+  det.append(el('summary', '', t('c.adv')));
+  det.append(el('p', '', t('c.advToken')));
   const row = el('div', 'token-row');
   const code = el('code', '', `${token.slice(0, 6)}${'•'.repeat(18)}`);
-  const show = el('button', 'btn btn-secondary', '表示');
+  const show = el('button', 'btn btn-secondary', t('c.show'));
   show.type = 'button';
   show.onclick = () => {
     code.textContent = code.textContent!.includes('•') ? token : `${token.slice(0, 6)}${'•'.repeat(18)}`;
   };
-  const copy = el('button', 'btn btn-secondary', 'コピー');
+  const copy = el('button', 'btn btn-secondary', t('copy'));
   copy.type = 'button';
   copy.onclick = () => void navigator.clipboard?.writeText(token);
   row.append(code, show, copy);
@@ -802,16 +919,16 @@ function renderContribute(): void {
     const c = commandsFor(state.os, location.origin, token);
     body.replaceChildren(
       osTabs(() => { drawAdv(); drawStart(); }),
-      el('p', '', '前提: Node.js 22 以上と mainline llama.cpp（b12017 以降）。'),
-      el('h3', '', '1. ワーカー CLI（単一ファイル・依存なし）'), cmdBox(c.download),
-      el('h3', '', '2. モデル（推奨: Abiray GSQ-RCO IQ2_XXS、本体 138.6 GB + Engram 110.6 GB を shard 6 としてリンク）'), cmdBox(c.model),
-      el('h3', '', '3. 起動（llama-server を自動起動して接続）'), cmdBox(c.start),
-      el('p', '', 'すでに llama-server を動かしている場合:'), cmdBox(c.startExisting),
-      el('h3', '', '複数台の PC で 1 つの DeepSeek を組む（llama.cpp RPC・信頼できる LAN 内のみ）'),
-      el('p', '', 'メモリを貸すだけの PC で次を実行し、表示された host:port を主 PC の start に --rpc-peers host:port,… で渡します。'),
+      el('p', '', t('c.prereq')),
+      el('h3', '', t('c.h1')), cmdBox(c.download),
+      el('h3', '', t('c.h2')), cmdBox(c.model),
+      el('h3', '', t('c.h3')), cmdBox(c.start),
+      el('p', '', t('c.existing')), cmdBox(c.startExisting),
+      el('h3', '', t('c.rpcH')),
+      el('p', '', t('c.rpcP')),
       cmdBox(c.rpc),
-      el('h3', '', 'SillyTavern / Cline / Claude Code から使う（ローカル API ブリッジ）'), cmdBox(c.serve),
-      el('p', '', 'OpenAI 互換: Base URL http://127.0.0.1:11435/v1 · モデル deepseek-v4.1-flash-uncensored。Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:11435'),
+      el('h3', '', t('c.bridgeH')), cmdBox(c.serve),
+      el('p', '', t('c.bridgeP')),
     );
   };
   drawAdv();
@@ -819,8 +936,8 @@ function renderContribute(): void {
   adv.append(det);
 
   const priv = el('section', 'card');
-  priv.append(el('h2', '', 'プライバシー'));
-  priv.append(el('p', '', '通信はすべて Cloudflare（Durable Object）経由の WSS 中継で、利用者とワーカーは互いの IP アドレスを知りません。サーバーはプロンプトと出力を保存・ログ出力しません（実行中のメモリ上のみ）。ランチャーとワーカーも既定でプロンプト・出力を表示・保存しません。ただしワーカーの PC 上ではプロンプトが処理されるため、機密情報は送らないでください。'));
+  priv.append(el('h2', '', t('c.privacy')));
+  priv.append(el('p', '', t('c.privacyP')));
   wrap.append(start, status, adv, priv);
 }
 
@@ -843,37 +960,37 @@ async function pairFromQuery(): Promise<void> {
   let timer: ReturnType<typeof setInterval> | undefined;
   dlg.addEventListener('close', () => clearInterval(timer), { once: true });
   dlg.showModal();
-  const fail = (t: string) => {
-    msg.textContent = t;
+  const fail = (text: string) => {
+    msg.textContent = text;
     approve.disabled = true;
   };
-  if (!code) return fail('ペアリングコードの形式が正しくありません。ランチャーの画面から開き直してください。');
+  if (!code) return fail(t('pair.badFormat'));
   approve.disabled = true;
-  $('pair-device').textContent = '確認中…';
+  $('pair-device').textContent = t('pair.checking');
   try {
     const r = await fetch(`/api/pair/info?code=${encodeURIComponent(code)}`);
-    if (!r.ok) return fail('このペアリングコードは期限切れか無効です。ランチャーの「新しいコード」から開き直してください。');
+    if (!r.ok) return fail(t('pair.invalid'));
     const info = (await r.json()) as { device: string; expiresAt: number; approved: boolean };
     $('pair-device').textContent = info.device;
     const tickExp = () => {
       const left = Math.max(0, Math.round((info.expiresAt - Date.now()) / 1000));
-      $('pair-exp').textContent = left > 0 ? `あと ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} 有効` : '期限切れ';
-      if (left === 0) fail('期限が切れました。ランチャーの「新しいコード」から開き直してください。');
+      $('pair-exp').textContent = left > 0 ? t('pair.left', { t: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` }) : t('pair.expired');
+      if (left === 0) fail(t('pair.expiredMsg'));
     };
     tickExp();
     timer = setInterval(tickExp, 1000);
     approve.disabled = false;
   } catch {
-    return fail('プールに接続できません。');
+    return fail(t('pair.noPool'));
   }
   approve.onclick = async () => {
     approve.disabled = true;
-    msg.textContent = '紐づけています…';
+    msg.textContent = t('pair.linking');
     try {
       const r = await fetch('/api/pair/approve', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ code }) });
       if (!r.ok) {
         const e = (await r.json().catch(() => null)) as { error?: { message?: string } } | null;
-        msg.textContent = r.status === 429 ? '試行が多すぎます。1 分待ってからやり直してください。' : r.status === 404 ? '期限切れか無効なコードです。' : (e?.error?.message ?? '紐づけに失敗しました。');
+        msg.textContent = r.status === 429 ? t('pair.tooMany') : r.status === 404 ? t('pair.gone') : (e?.error?.message ?? t('pair.failed'));
         approve.disabled = r.status === 404;
         return;
       }
@@ -884,14 +1001,16 @@ async function pairFromQuery(): Promise<void> {
       $('pair-done').hidden = false;
       void refreshCredit();
     } catch {
-      msg.textContent = 'プールに接続できません。';
+      msg.textContent = t('pair.noPool');
       approve.disabled = false;
     }
   };
 }
 
 // ---- shell ---------------------------------------------------------------------------------------------------------
+let mode: 'chat' | 'contribute' = 'chat';
 function showMode(m: 'chat' | 'contribute'): void {
+  mode = m;
   $('mode-chat').setAttribute('aria-selected', String(m === 'chat'));
   $('mode-contribute').setAttribute('aria-selected', String(m === 'contribute'));
   $('chat-mode').hidden = m !== 'chat';
@@ -905,7 +1024,80 @@ function closeSidebar(): void {
   $('menu').setAttribute('aria-expanded', 'false');
 }
 
+/** re-translate everything: static markup, then the parts drawn from code */
+function switchLang(l: Lang): void {
+  if (l === lang()) return;
+  setLang(l);
+  document.documentElement.lang = l;
+  applyI18n(document);
+  renderLangToggle();
+  renderCredit();
+  renderStats();
+  void reloadPresets().then(() => {
+    renderChat();
+    renderConvList();
+    renderPresetChip();
+  });
+  if (mode === 'contribute') renderContribute();
+}
+
+function renderLangToggle(): void {
+  for (const s of document.querySelectorAll<HTMLElement>('#lang-toggle [data-l]')) s.classList.toggle('is-on', s.dataset.l === lang());
+}
+
+function renderThemeToggle(): void {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  $('theme-toggle').setAttribute('aria-pressed', String(dark));
+  $('theme-toggle').title = `${t('theme')}: ${t(dark ? 'theme.dark' : 'theme.light')}`;
+}
+
+async function exportBackup(): Promise<void> {
+  const blob = new Blob([JSON.stringify(makeBackup(await listConversations(), state.presets), null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = backupFileName();
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function importBackup(file: File): Promise<void> {
+  try {
+    const b = parseBackup(await file.text());
+    await saveConversations(b.conversations);
+    for (const p of b.presets) await savePreset(p);
+    await reloadPresets();
+    state.convs = await listConversations();
+    renderConvList();
+    setStatus(t('backup.done', { n: b.conversations.length }));
+  } catch (e) {
+    setStatus(e instanceof BackupError ? t('backup.bad') : t('err.generic'));
+  }
+}
+
 async function boot(): Promise<void> {
+  initLang();
+  document.documentElement.lang = lang();
+  applyI18n(document);
+  renderLangToggle();
+  applyTheme();
+  renderThemeToggle();
+  watchSystemTheme(renderThemeToggle);
+  $('lang-toggle').onclick = () => switchLang(lang() === 'ja' ? 'en' : 'ja');
+  $('theme-toggle').onclick = () => {
+    // quick toggle flips light <-> dark; "System" stays available in Settings
+    setThemePref(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    renderThemeToggle();
+  };
+  $('backup-export').onclick = () => void exportBackup();
+  $<HTMLInputElement>('backup-import').onchange = (e) => {
+    const input = e.target as HTMLInputElement;
+    const f = input.files?.[0];
+    input.value = '';
+    if (f) void importBackup(f);
+  };
+  $('nw-settings').onclick = () => openSettings('byok');
   await reloadPresets();
   state.convs = await listConversations();
   select(newConversation());
@@ -932,7 +1124,7 @@ async function boot(): Promise<void> {
   };
   $('scrim').onclick = closeSidebar;
   $('wipe').onclick = async () => {
-    if (!confirm('この端末に保存した会話履歴をすべて消去します。元に戻せません。よろしいですか？')) return;
+    if (!confirm(t('wipe.confirm'))) return;
     state.gen?.cancel();
     await wipeConversations();
     state.convs = [];
@@ -963,7 +1155,7 @@ async function boot(): Promise<void> {
   void refreshStats();
   setInterval(() => void refreshStats(), 8000);
   void refreshCredit();
-  pool.connect().catch(() => setStatus('プールに接続できません（再送信で再接続します）'));
+  pool.connect().catch(() => setStatus(t('status.noPool')));
   await pairFromQuery();
   await linkFromHash();
   window.addEventListener('hashchange', () => void linkFromHash());

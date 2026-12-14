@@ -5,7 +5,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PoolError } from '../../src/pool/client.js';
-import { BASE, FakeWorker, client, credit, dump, grant, hasWorkerd, reset, sleep, stats, token, until, workerdLog } from '../helpers/pool.js';
+import { CREDIT_RULES, tokenCredit } from '../../src/pool/credits.js';
+import { BASE, FakeWorker, client, credit, dump, grant, hasWorkerd, rawBalance, reset, sleep, stats, token, until, workerdLog } from '../helpers/pool.js';
 
 const d = hasWorkerd ? describe : describe.skip;
 const open: { close(): void }[] = [];
@@ -107,26 +108,43 @@ d('PoolDO (workerd)', () => {
     await f.done;
   });
 
-  it('credits a worker for lent time x memory and for tokens served to other accounts', async () => {
+  it('credits a worker mainly for tokens (x its measured speed) plus a small capped time bonus', async () => {
     const w = track(new FakeWorker());
     await w.connect({ heartbeat: false });
     await sleep(1500);
     w.heartbeat();
     await until(() => w.credit > 0, 'time credit');
-    // 100 GiB x 0.01 credit/GiB-min x ~1.5 s
-    expect(w.credit).toBeGreaterThan(0.015);
-    expect(w.credit).toBeLessThan(0.1);
-    const before = (await credit(w.tok)).balance;
+    // availability bonus: 100 GiB declared, counted as 64 GiB x 0.0005 credit/GiB-min x ~1.5 s (shown rounded)
+    expect(w.credit).toBeGreaterThan(0);
+    expect(w.credit).toBeLessThan(0.002);
+    const before = await rawBalance(w.tok);
     const c = track(client());
     const job = c.chat(user('hi'), {});
     const j = await w.nextJob();
     w.delta(j.id, 'a'.repeat(3000));
     w.done(j.id, { prompt_tokens: 400, completion_tokens: 1000 });
-    await job.done;
-    const after = (await credit(w.tok)).balance;
-    // 1000 completion + prompt x 0.25, the reported 400 prompt tokens capped at 2 x estimate + 64 (= 74 for "hi")
-    expect(after - before).toBeGreaterThan(1.01);
-    expect(after - before).toBeLessThan(1.03);
+    const res = await job.done;
+    // 1000 completion + prompt x 0.25 (the reported 400 capped at 2 x estimate + 64); dumped in one frame, so the
+    // measured speed is >= 1000 tok/s and the factor clamps at 1.5x
+    expect(res.usage.completion_tokens).toBe(1000);
+    expect((await rawBalance(w.tok)) - before).toBeCloseTo(tokenCredit(res.usage) * CREDIT_RULES.speedFactor[1], 6);
+  });
+
+  it('a crawling worker earns half the token formula (speed measured by the DO, not reported)', async () => {
+    const w = track(new FakeWorker());
+    await w.connect({ heartbeat: false });
+    const before = await rawBalance(w.tok);
+    const c = track(client());
+    const job = c.chat(user('hi'), {});
+    const j = await w.nextJob();
+    for (let i = 0; i < 9; i++) {
+      w.delta(j.id, 'word ');
+      await sleep(250);
+    }
+    // ~9 tokens over ~2 s: 4.5 tok/s, far below the 20 tok/s reference -> 0.5x
+    w.done(j.id, { prompt_tokens: 10, completion_tokens: 9 });
+    const res = await job.done;
+    expect((await rawBalance(w.tok)) - before).toBeCloseTo(tokenCredit(res.usage) * CREDIT_RULES.speedFactor[0], 6);
   });
 
   it('does not credit a worker for its own account', async () => {

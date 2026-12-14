@@ -5,9 +5,12 @@
  *
  *   GET  /v1/models
  *   POST /v1/chat/completions        OpenAI (stream / non-stream, tools)
- *   POST /v1/messages                Anthropic Messages (stream / non-stream, tool_use)
+ *   POST /v1/messages                Anthropic Messages (stream / non-stream, tool_use, extended thinking: with
+ *                                    `thinking: {type: "enabled"}` the reasoning comes back as `thinking` blocks)
  *   POST /v1/messages/count_tokens   Anthropic (estimate)
  *
+ * Backpressure: while a streamed response is backed up (the local app reads slowly) the bridge stops acknowledging
+ * the pool stream, so the DO holds the output back; past BRIDGE_BUFFER_MAX the request is cut off cleanly.
  * Zero-log: request and response bodies are never printed.
  */
 import http from 'node:http';
@@ -36,6 +39,28 @@ export interface ServeHandle {
   /** pool connection state, for the dashboard */
   pool(): { connected: boolean; balance: number | null; priority: boolean };
   close(): void;
+}
+
+/** a streamed response with more than this queued for the local app stops acknowledging the pool stream */
+export const BRIDGE_BUFFER_HIGH = 256 * 1024;
+/** ... and is cut off past this */
+export const BRIDGE_BUFFER_MAX = 8 * 1024 * 1024;
+
+/** flow-control hooks of a streamed HTTP response: `canAck` for the pool client, `overflow` true once cut off */
+export function streamGuard(res: { writableLength: number; destroy(): void }, cancel: () => void): { canAck(): boolean; check(): boolean } {
+  let cut = false;
+  return {
+    canAck: () => res.writableLength < BRIDGE_BUFFER_HIGH,
+    /** call after each write: false (and the job cancelled, the response destroyed) once the buffer overflowed */
+    check() {
+      if (cut) return false;
+      if (res.writableLength <= BRIDGE_BUFFER_MAX) return true;
+      cut = true;
+      cancel();
+      res.destroy();
+      return false;
+    },
+  };
 }
 
 const HTTP_STATUS: Record<string, number> = {
@@ -118,8 +143,10 @@ export function startServe(o: ServeOptions): Promise<ServeHandle> {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       sse(res, chunk({ role: 'assistant', content: '' }));
     };
+    const guard = streamGuard(res, () => job.cancel());
     const job = pool.chat(messages, params, {
       onStart: begin,
+      canAck: guard.canAck,
       onDelta(c, r, tc) {
         content += c;
         reasoningText += r;
@@ -131,6 +158,7 @@ export function startServe(o: ServeOptions): Promise<ServeHandle> {
         if (r) d.reasoning_content = r;
         if (tc) d.tool_calls = tc;
         sse(res, chunk(d));
+        guard.check();
       },
     }, { continue: cont });
     req.on('close', () => { if (!res.writableEnded) job.cancel(); });
@@ -165,7 +193,7 @@ export function startServe(o: ServeOptions): Promise<ServeHandle> {
     const a = fromAnthropic(b);
     const id = `msg_${randomId(12)}`;
     const stream = b.stream === true;
-    const blocks: ({ type: 'text'; text: string } | { type: 'tool_use'; id: string; name: string; input: unknown; json: string })[] = [];
+    const blocks: ({ type: 'text'; text: string } | { type: 'thinking'; thinking: string; signature: string } | { type: 'tool_use'; id: string; name: string; input: unknown; json: string })[] = [];
     let open = -1; // index of the open streamed block
     const toolIdx = new Map<number, number>(); // OpenAI tool index -> block index
     let started = false;
@@ -177,13 +205,32 @@ export function startServe(o: ServeOptions): Promise<ServeHandle> {
       ev('message_start', { type: 'message_start', message: { id, type: 'message', role: 'assistant', model: MODEL_ID, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: promptTokensEstimate(a.messages), output_tokens: 0 } } });
     };
     const closeOpen = () => {
-      if (open >= 0 && stream) ev('content_block_stop', { type: 'content_block_stop', index: open });
+      if (open >= 0 && stream) {
+        const blk = blocks[open];
+        // a thinking block ends with its signature (opaque here: clients only echo it back, and it is ignored)
+        if (blk?.type === 'thinking') ev('content_block_delta', { type: 'content_block_delta', index: open, delta: { type: 'signature_delta', signature: blk.signature } });
+        ev('content_block_stop', { type: 'content_block_stop', index: open });
+      }
       open = -1;
     };
+    const guard = streamGuard(res, () => job.cancel());
     const job = pool.chat(a.messages, a.params, {
       onStart: begin,
-      onDelta(c, _r, tc) {
-        // reasoning is not forwarded (Anthropic thinking blocks need signatures)
+      canAck: guard.canAck,
+      onDelta(c, r, tc) {
+        // reasoning becomes Anthropic `thinking` blocks when the request enabled extended thinking
+        if (r && a.thinking) {
+          let blk = blocks[blocks.length - 1];
+          if (!blk || blk.type !== 'thinking' || open !== blocks.length - 1) {
+            closeOpen();
+            blk = { type: 'thinking', thinking: '', signature: thinkingSignature() };
+            blocks.push(blk);
+            open = blocks.length - 1;
+            if (stream) { begin(); ev('content_block_start', { type: 'content_block_start', index: open, content_block: { type: 'thinking', thinking: '' } }); }
+          }
+          blk.thinking += r;
+          if (stream) ev('content_block_delta', { type: 'content_block_delta', index: open, delta: { type: 'thinking_delta', thinking: r } });
+        }
         if (c) {
           let blk = blocks[blocks.length - 1];
           if (!blk || blk.type !== 'text' || open !== blocks.length - 1) {
@@ -215,6 +262,7 @@ export function startServe(o: ServeOptions): Promise<ServeHandle> {
             if (stream && open === bi) ev('content_block_delta', { type: 'content_block_delta', index: bi, delta: { type: 'input_json_delta', partial_json: part } });
           }
         }
+        if (stream) guard.check();
       },
     });
     req.on('close', () => { if (!res.writableEnded) job.cancel(); });
@@ -230,7 +278,10 @@ export function startServe(o: ServeOptions): Promise<ServeHandle> {
         res.end();
         return;
       }
-      const content = blocks.map((x) => (x.type === 'text' ? { type: 'text', text: x.text } : { type: 'tool_use', id: x.id, name: x.name, input: parseJson(x.json) }));
+      const content = blocks.map((x) =>
+        x.type === 'text' ? { type: 'text', text: x.text }
+        : x.type === 'thinking' ? { type: 'thinking', thinking: x.thinking, signature: x.signature }
+        : { type: 'tool_use', id: x.id, name: x.name, input: parseJson(x.json) });
       sendJson(res, 200, { id, type: 'message', role: 'assistant', model: MODEL_ID, content, stop_reason: stop, stop_sequence: null, usage: { input_tokens: r.usage.prompt_tokens, output_tokens: r.usage.completion_tokens } });
     } catch (e) {
       const pe = e instanceof PoolError ? e : new PoolError('internal', 'internal error');
@@ -281,8 +332,12 @@ function reasoningOf(b: Record<string, unknown>): boolean | undefined {
   return undefined;
 }
 
-/** Anthropic Messages request -> pool chat (system, text, tool_use / tool_result blocks, tools, tool_choice) */
-export function fromAnthropic(b: Record<string, unknown>): { messages: ChatMessage[]; params: GenParams } {
+/** opaque signature of a thinking block we produce (Anthropic clients echo it back unchanged; we never verify it) */
+const thinkingSignature = (): string => `neuromesh-${randomId(24)}`;
+
+/** Anthropic Messages request -> pool chat (system, text, tool_use / tool_result blocks, tools, tool_choice,
+ *  extended thinking). Thinking blocks in the history are dropped, like the Anthropic API does for earlier turns. */
+export function fromAnthropic(b: Record<string, unknown>): { messages: ChatMessage[]; params: GenParams; thinking: boolean } {
   const messages: ChatMessage[] = [];
   const textOf = (c: unknown): string =>
     typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (isObj(x) && x.type === 'text' && typeof x.text === 'string' ? x.text : '')).join('') : '';
@@ -316,7 +371,8 @@ export function fromAnthropic(b: Record<string, unknown>): { messages: ChatMessa
   if (typeof b.temperature === 'number') params.temperature = b.temperature;
   if (typeof b.top_p === 'number') params.top_p = b.top_p;
   if (Array.isArray(b.stop_sequences)) params.stop = b.stop_sequences.filter((x): x is string => typeof x === 'string');
-  if (isObj(b.thinking)) params.reasoning = b.thinking.type === 'enabled';
+  const thinking = isObj(b.thinking) && (b.thinking.type === 'enabled' || b.thinking.type === 'adaptive');
+  if (isObj(b.thinking)) params.reasoning = thinking;
   if (Array.isArray(b.tools) && b.tools.length) {
     params.tools = b.tools.filter(isObj).filter((t) => typeof t.name === 'string' && isObj(t.input_schema)).map((t) => ({
       type: 'function',
@@ -331,7 +387,7 @@ export function fromAnthropic(b: Record<string, unknown>): { messages: ChatMessa
     }
     if (!params.tools.length) delete params.tools;
   }
-  return { messages, params };
+  return { messages, params, thinking };
 }
 
 /** collects streamed OpenAI tool-call fragments into whole calls */

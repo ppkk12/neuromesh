@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseArgs } from '../../cli/args.js';
 import { LlamaError, llamaArgs, llamaChat, llamaHealthy, llamaInfo } from '../../cli/llama.js';
-import { ToolAcc, fromAnthropic } from '../../cli/serve.js';
+import { BRIDGE_BUFFER_HIGH, BRIDGE_BUFFER_MAX, ToolAcc, fromAnthropic, streamGuard } from '../../cli/serve.js';
 import { cardSystemPrompt, parseCharCard, pngTextChunks } from '../../src/web/charcard.js';
 import { commandsFor, detectOs } from '../../src/web/commands.js';
 import { type MockLlama, startMockLlama } from '../helpers/mock-llama.js';
@@ -97,6 +97,36 @@ function pngWithText(key: string, text: string): Uint8Array {
   const data = [...Array.from(key, (c) => c.charCodeAt(0)), 0, ...Array.from(text, (c) => c.charCodeAt(0))];
   return new Uint8Array([...sig, ...chunk('IHDR', new Array(13).fill(0)), ...chunk('tEXt', data), ...chunk('IEND', [])]);
 }
+
+describe('Anthropic extended thinking and bridge backpressure', () => {
+  it('turns thinking on for enabled / adaptive, off for disabled, and leaves it to the model otherwise', () => {
+    const m = [{ role: 'user', content: 'x' }];
+    expect(fromAnthropic({ messages: m, thinking: { type: 'enabled', budget_tokens: 2048 } })).toMatchObject({ thinking: true, params: { reasoning: true } });
+    expect(fromAnthropic({ messages: m, thinking: { type: 'adaptive' } })).toMatchObject({ thinking: true, params: { reasoning: true } });
+    expect(fromAnthropic({ messages: m, thinking: { type: 'disabled' } })).toMatchObject({ thinking: false, params: { reasoning: false } });
+    const none = fromAnthropic({ messages: m });
+    expect(none.thinking).toBe(false);
+    expect(none.params.reasoning).toBeUndefined();
+    // earlier thinking blocks are dropped from the history
+    const h = fromAnthropic({ messages: [...m, { role: 'assistant', content: [{ type: 'thinking', thinking: 'secret', signature: 's' }, { type: 'text', text: 'hi' }] }] });
+    expect(h.messages[1]).toEqual({ role: 'assistant', content: 'hi' });
+  });
+
+  it('stops acknowledging while the HTTP response is backed up and cuts it off past the maximum', () => {
+    const res = { writableLength: 0, destroyed: false, destroy() { this.destroyed = true; } };
+    let cancelled = 0;
+    const g = streamGuard(res, () => cancelled++);
+    expect(g.canAck()).toBe(true);
+    res.writableLength = BRIDGE_BUFFER_HIGH;
+    expect(g.canAck()).toBe(false);
+    expect(g.check()).toBe(true);
+    res.writableLength = BRIDGE_BUFFER_MAX + 1;
+    expect(g.check()).toBe(false);
+    expect(g.check()).toBe(false);
+    expect(cancelled).toBe(1);
+    expect(res.destroyed).toBe(true);
+  });
+});
 
 describe('character cards', () => {
   const card = { spec: 'chara_card_v2', data: { name: 'ミク', description: '{{char}} is cheerful. {{user}} is a friend.', personality: 'kind', scenario: 'cafe', first_mes: 'こんにちは、{{user}}！', mes_example: '' } };

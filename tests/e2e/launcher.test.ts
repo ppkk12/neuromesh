@@ -77,20 +77,30 @@ d('E2E: launcher dashboard + device pairing + smart idle', () => {
 
   it('pairs with one click in the browser: the launcher receives a token of that account (nothing copied)', async () => {
     const firstToken = readFileSync(path.join(home, 'token'), 'utf8').trim();
-    const dash = await br.newPage();
+    const dash = await br.newPage({ locale: 'ja-JP' });
     await dash.goto(ui);
     await dash.waitForFunction(() => /^[2-9A-Z]{4}-[2-9A-Z]{4}$/.test(document.getElementById('pair-code')!.textContent ?? ''));
     expect(await dash.textContent('#pair-status')).toBe('承認待ち');
-    const code = (await dash.textContent('#pair-code'))!;
-    const pairUrl = /approve this PC in the browser → (\S+)/.exec(out.join(''))![1]!;
-    expect(pairUrl).toBe(`${BASE}/?pair=${code}`);
 
     // the user's own browser, with credits on its account
-    const ctx = await br.newContext();
+    const ctx = await br.newContext({ locale: 'ja-JP' });
     const page = await ctx.newPage();
     await page.goto(BASE);
     const browserTok = await page.evaluate(() => localStorage.getItem('nm.credit-token')!);
     await grant(browserTok, 7);
+
+    // test codes live 4 s (PAIR_TTL_MS), so take a fresh one with the dashboard's 新しいコード button right before
+    // approving; the launcher logs the URL of every code it issues
+    const firstCode = (await dash.textContent('#pair-code'))!;
+    await dash.click('#pair-new');
+    await dash.waitForFunction((c) => {
+      const t = document.getElementById('pair-code')!.textContent ?? '';
+      return t !== c && /^[2-9A-Z]{4}-[2-9A-Z]{4}$/.test(t);
+    }, firstCode);
+    const code = (await dash.textContent('#pair-code'))!;
+    const urls = [...out.join('').matchAll(/approve this PC in the browser → (\S+)/g)].map((m) => m[1]);
+    const pairUrl = urls.at(-1)!;
+    expect(pairUrl).toBe(`${BASE}/?pair=${code}`);
     await page.goto(pairUrl);
     await page.waitForSelector('#pair[open]');
     await until(async () => ((await page.textContent('#pair-device')) ?? '').includes('RAM'), 'device label');
@@ -114,7 +124,7 @@ d('E2E: launcher dashboard + device pairing + smart idle', () => {
   });
 
   it('smart idle: lends after the idle time, pauses at the first input and for a full-screen game', async () => {
-    const dash = await br.newPage();
+    const dash = await br.newPage({ locale: 'ja-JP' });
     await dash.goto(ui);
     await until(async () => (await dash.textContent('#lend-state')) === '待機中', 'waiting');
     expect(await dash.textContent('#lend-detail')).toContain('あと 1 分');
@@ -140,7 +150,7 @@ d('E2E: launcher dashboard + device pairing + smart idle', () => {
   });
 
   it('dashboard: big switch, mode switch saved, SillyTavern test, Claude Code command, phone QR, open chat', async () => {
-    const dash = await br.newPage();
+    const dash = await br.newPage({ locale: 'ja-JP' });
     await dash.goto(ui);
     await until(async () => (await dash.getAttribute('#lend-switch', 'aria-checked')) === 'true', 'switch on');
     await dash.click('[data-mode="schedule"]');
@@ -172,6 +182,29 @@ d('E2E: launcher dashboard + device pairing + smart idle', () => {
     await dash.close();
   });
 
+  it('dashboard in English: auto-detected, the launcher\'s own status texts translated, JA / EN toggle remembered', async () => {
+    const ctx = await br.newContext({ locale: 'en-US' });
+    const dash = await ctx.newPage();
+    await dash.goto(ui);
+    await dash.waitForFunction(() => document.getElementById('ver')!.textContent !== '');
+    expect(await dash.getAttribute('html', 'lang')).toBe('en');
+    const EN = ['Off', 'Waiting', 'Loading', 'Lending', 'Error', 'Use-only mode', 'Needs setup'];
+    expect(EN).toContain(await dash.textContent('#lend-state'));
+    expect(await dash.textContent('#lend-detail')).not.toMatch(/[\u3040-\u30ff]/);
+    expect(await dash.textContent('#mode-h')).toBe('When to lend');
+    await until(async () => ((await dash.textContent('#hw-kv')) ?? '').includes('Free disk'), 'hardware in English', 30_000);
+    expect(await dash.textContent('#rec-summary')).not.toMatch(/[぀-ヿ]/);
+    expect(await dash.evaluate(() => document.body.innerText)).not.toMatch(/[぀-ヿ]/);
+    await dash.click('#lang');
+    expect(await dash.getAttribute('html', 'lang')).toBe('ja');
+    expect(await dash.textContent('#mode-h')).toBe('稼働モード');
+    expect(['オフ', '待機中', '読み込み中', '貸出中', 'エラー', '使う専用モード', 'セットアップ待ち']).toContain(await dash.textContent('#lend-state'));
+    await dash.reload();
+    await dash.waitForFunction(() => document.getElementById('ver')!.textContent !== '');
+    expect(await dash.textContent('#mode-h')).toBe('稼働モード');
+    await ctx.close();
+  });
+
   it('the dashboard API is only for this page: key, host and CORS checks', async () => {
     expect((await fetch(`http://127.0.0.1:${port}/ui/api/state`)).status).toBe(401);
     const evil = await rawGet(port, '/ui', { host: `evil.example:${port}` });
@@ -184,7 +217,7 @@ d('E2E: launcher dashboard + device pairing + smart idle', () => {
   });
 
   it('Contribute page: one-click launcher download and the one-line installer for the detected OS', async () => {
-    const ctx = await br.newContext({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36' });
+    const ctx = await br.newContext({ locale: 'ja-JP', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36' });
     const page = await ctx.newPage();
     await page.goto(BASE);
     await page.click('#mode-contribute');

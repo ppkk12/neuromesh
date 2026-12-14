@@ -2,9 +2,11 @@
  * Pool client over one WSS connection to the Durable Object (browser and Node >= 22: both have a global WebSocket).
  * Multiplexes jobs by id, reconnects with backoff. A job whose connection drops fails with `disconnected` (the DO
  * cancels it on its side); callers decide whether to retry.
+ * Flow control: the client acknowledges the delta bytes it consumed (hello `flow: true`); a consumer that cannot keep
+ * up (`canAck()` false, e.g. an HTTP response that is backed up) simply stops acknowledging and the DO holds back.
  */
 import type { ChatMessage, CreditInfo, FinishReason, GenParams, Lane, ServerToClient, ToolCallDelta, Usage } from './protocol.js';
-import { randomId } from './protocol.js';
+import { deltaBytes, randomId } from './protocol.js';
 
 export interface JobHandlers {
   onQueued?(lane: Lane, position: number, workers: number): void;
@@ -12,6 +14,8 @@ export interface JobHandlers {
   onDelta?(content: string, reasoning: string, toolCalls?: ToolCallDelta[]): void;
   /** the worker vanished: generation restarts elsewhere (reset: discard what was shown so far) */
   onRequeued?(reset: boolean): void;
+  /** false while the consumer is backed up: acknowledgements wait (the DO then holds the stream back) */
+  canAck?(): boolean;
 }
 
 export interface JobResult {
@@ -29,6 +33,10 @@ export class PoolError extends Error {
 
 interface Pending {
   h: JobHandlers;
+  /** delta bytes received / acknowledged */
+  rx: number;
+  acked: number;
+  ackTimer?: ReturnType<typeof setTimeout>;
   resolve(r: JobResult): void;
   reject(e: PoolError): void;
 }
@@ -48,6 +56,8 @@ export class PoolClient {
   private readonly jobs = new Map<string, Pending>();
   private closed = false;
   private backoff = 500;
+  /** acknowledge at least every this many delta bytes (from `ready`; 0: the DO does not do flow control) */
+  private ackBytes = 0;
   credit: CreditInfo | null = null;
 
   constructor(private readonly o: PoolClientOptions) {}
@@ -69,7 +79,7 @@ export class PoolClient {
           reject(new PoolError('connect_timeout', 'could not reach the pool'));
         }
       }, 15_000);
-      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token: this.o.token, client: this.o.client ?? 'web' }));
+      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token: this.o.token, client: this.o.client ?? 'web', flow: true }));
       ws.onmessage = (ev) => {
         let m: ServerToClient;
         try {
@@ -81,6 +91,7 @@ export class PoolClient {
           settled = true;
           clearTimeout(timer);
           this.backoff = 500;
+          this.ackBytes = typeof m.ackBytes === 'number' && m.ackBytes > 0 ? m.ackBytes : 0;
           this.credit = m.credit;
           this.o.onCredit?.(m.credit);
           this.o.onState?.('open');
@@ -103,6 +114,7 @@ export class PoolClient {
         this.o.onState?.('closed');
         for (const [id, p] of this.jobs) {
           this.jobs.delete(id);
+          if (p.ackTimer) clearTimeout(p.ackTimer);
           p.reject(new PoolError('disconnected', 'connection to the pool was lost'));
         }
         if (!settled) {
@@ -129,9 +141,14 @@ export class PoolClient {
       case 'start':
         this.jobs.get(m.id)?.h.onStart?.();
         return;
-      case 'delta':
-        this.jobs.get(m.id)?.h.onDelta?.(m.c ?? '', m.r ?? '', m.tc);
+      case 'delta': {
+        const p = this.jobs.get(m.id);
+        if (!p) return;
+        p.h.onDelta?.(m.c ?? '', m.r ?? '', m.tc);
+        p.rx += deltaBytes(m.c, m.r, m.tc);
+        this.maybeAck(m.id, p);
         return;
+      }
       case 'requeued':
         this.jobs.get(m.id)?.h.onRequeued?.(m.reset);
         return;
@@ -139,6 +156,7 @@ export class PoolClient {
         const p = this.jobs.get(m.id);
         if (!p) return;
         this.jobs.delete(m.id);
+        if (p.ackTimer) clearTimeout(p.ackTimer);
         this.credit = m.credit;
         this.o.onCredit?.(m.credit);
         p.resolve({ finish: m.finish, usage: m.usage, charged: m.charged, credit: m.credit });
@@ -149,10 +167,26 @@ export class PoolClient {
         const p = this.jobs.get(m.id);
         if (!p) return;
         this.jobs.delete(m.id);
+        if (p.ackTimer) clearTimeout(p.ackTimer);
         p.reject(new PoolError(m.code, m.message));
         return;
       }
     }
+  }
+
+  /** acknowledge the consumed bytes of a job when enough arrived and the consumer keeps up (else retry shortly) */
+  private maybeAck(id: string, p: Pending): void {
+    if (!this.ackBytes || p.ackTimer || p.rx - p.acked < this.ackBytes) return;
+    if (p.h.canAck && !p.h.canAck()) {
+      p.ackTimer = setTimeout(() => {
+        p.ackTimer = undefined;
+        if (this.jobs.get(id) === p) this.maybeAck(id, p);
+      }, 50);
+      return;
+    }
+    if (this.ws?.readyState !== 1) return;
+    p.acked = p.rx;
+    this.ws.send(JSON.stringify({ t: 'ack', id, n: p.rx }));
   }
 
   /** start a chat job; `cancel()` stops it (resolves with finish 'cancelled') */
@@ -161,7 +195,7 @@ export class PoolClient {
     const done = (async () => {
       await this.connect();
       return new Promise<JobResult>((resolve, reject) => {
-        this.jobs.set(id, { h, resolve, reject });
+        this.jobs.set(id, { h, resolve, reject, rx: 0, acked: 0 });
         this.ws!.send(JSON.stringify({ t: 'chat', id, messages, params, ...(opts.continue ? { continue: true } : {}) }));
       });
     })();

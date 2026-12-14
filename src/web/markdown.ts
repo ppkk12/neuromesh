@@ -2,6 +2,8 @@
  * Minimal, safe Markdown -> DOM (no innerHTML): fenced code blocks (with a copy button), inline code, **bold**,
  * *italic*, headings, list bullets and paragraphs. Enough for chat, coding answers and prose.
  */
+import { t } from './i18n.js';
+
 export function renderMarkdown(el: HTMLElement, src: string): void {
   const frag = document.createDocumentFragment();
   const lines = src.split('\n');
@@ -55,15 +57,21 @@ function codeBlock(code: string, lang: string): HTMLElement {
   const head = document.createElement('div');
   head.className = 'md-code-head';
   const l = document.createElement('span');
-  l.textContent = lang || 'code';
+  l.className = 'md-lang';
+  l.textContent = lang || 'text';
   const b = document.createElement('button');
   b.type = 'button';
   b.className = 'md-copy';
-  b.textContent = 'コピー';
+  b.textContent = t('copy');
+  b.setAttribute('aria-label', `${t('copy')} (${lang || 'text'})`);
   b.onclick = () => {
     void navigator.clipboard?.writeText(code).then(() => {
-      b.textContent = 'コピー済み';
-      setTimeout(() => (b.textContent = 'コピー'), 1200);
+      b.textContent = t('copied');
+      b.classList.add('is-done');
+      setTimeout(() => {
+        b.textContent = t('copy');
+        b.classList.remove('is-done');
+      }, 1200);
     });
   };
   head.append(l, b);

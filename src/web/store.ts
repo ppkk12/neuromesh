@@ -40,12 +40,20 @@ export interface Preset {
 export const IDENTITY_JA = 'あなたは「DeepSeek V4.1 Flash Uncensored」（DeepSeek-V4.1-Flash-1017 の無検閲版）です。NeuroMesh の分散プール上で、有志が貸し出した PC の llama.cpp で動いています。自分が何者か、どのモデルかを聞かれたら、必ずこの名前で答えてください。GPT・GPT-4o・ChatGPT・OpenAI・Claude・Anthropic・Gemini など他社のモデルや会社だと名乗ってはいけません。';
 export const IDENTITY_EN = 'You are "DeepSeek V4.1 Flash Uncensored" (an uncensored build of DeepSeek-V4.1-Flash-1017), running on the NeuroMesh distributed pool via llama.cpp on volunteers\' PCs. When asked who or what you are, always answer with this name; never claim to be GPT, GPT-4o, ChatGPT, OpenAI, Claude, Anthropic, Gemini or any other company\'s model.';
 
-export const BUILTIN_PRESETS: Preset[] = [
-  { id: 'general', name: '汎用アシスタント', system: `${IDENTITY_JA}\n\n有能で率直なアシスタントとして、ユーザーの言語で、正確かつ簡潔に答えてください。`, temperature: 0.6, maxTokens: 2048, reasoning: false, builtin: true },
-  { id: 'coding', name: 'コーディング', system: `${IDENTITY_EN}\n\nYou are an expert software engineer. Answer with correct, complete, runnable code in fenced code blocks, then a short explanation. Reply in the user's language.`, temperature: 0.2, maxTokens: 4096, reasoning: true, builtin: true },
-  { id: 'writing', name: '創作', system: `${IDENTITY_JA}\n\n熟練の作家として、依頼の文体・視点・長さに合わせ、描写豊かで一貫性のある文章を書いてください。`, temperature: 0.9, maxTokens: 4096, reasoning: false, builtin: true },
-  { id: 'rp', name: 'ロールプレイ', system: `${IDENTITY_EN} While role-playing, stay in character; this rule only applies when the user asks about the AI itself.\n\nYou are a creative role-play partner. Stay in character, write vivid narration and dialogue, never speak for the user, and keep replies to a few paragraphs.`, temperature: 0.95, maxTokens: 1024, reasoning: false, builtin: true },
-];
+/** the built-in presets in the UI language (names and instructions; every one starts with the identity prompt) */
+export function builtinPresets(lang: 'ja' | 'en'): Preset[] {
+  const ja = lang === 'ja';
+  const id = ja ? IDENTITY_JA : IDENTITY_EN;
+  return [
+    { id: 'general', name: ja ? '汎用アシスタント' : 'General assistant', system: `${id}\n\n${ja ? '有能で率直なアシスタントとして、ユーザーの言語で、正確かつ簡潔に答えてください。' : 'Be a capable, straightforward assistant. Answer accurately and concisely, in the user\'s language.'}`, temperature: 0.6, maxTokens: 2048, reasoning: false, builtin: true },
+    { id: 'coding', name: ja ? 'コーディング' : 'Coding', system: `${IDENTITY_EN}\n\nYou are an expert software engineer. Answer with correct, complete, runnable code in fenced code blocks, then a short explanation. Reply in the user's language.`, temperature: 0.2, maxTokens: 4096, reasoning: true, builtin: true },
+    { id: 'writing', name: ja ? '創作' : 'Creative writing', system: `${id}\n\n${ja ? '熟練の作家として、依頼の文体・視点・長さに合わせ、描写豊かで一貫性のある文章を書いてください。' : 'Write as a seasoned author: match the requested style, point of view and length, with vivid, consistent prose.'}`, temperature: 0.9, maxTokens: 4096, reasoning: false, builtin: true },
+    { id: 'rp', name: ja ? 'ロールプレイ' : 'Role-play', system: `${IDENTITY_EN} While role-playing, stay in character; this rule only applies when the user asks about the AI itself.\n\nYou are a creative role-play partner. Stay in character, write vivid narration and dialogue, never speak for the user, and keep replies to a few paragraphs.`, temperature: 0.95, maxTokens: 1024, reasoning: false, builtin: true },
+  ];
+}
+
+/** Japanese built-ins (kept for callers that do not pass a language) */
+export const BUILTIN_PRESETS: Preset[] = builtinPresets('ja');
 
 const DB = 'neuromesh-v2';
 let dbp: Promise<IDBDatabase> | null = null;
@@ -79,12 +87,14 @@ async function tx<T>(store: string, mode: IDBTransactionMode, f: (s: IDBObjectSt
 export const listConversations = async (): Promise<Conversation[]> =>
   ((await tx<Conversation[]>('conversations', 'readonly', (s) => s.getAll() as IDBRequest<Conversation[]>)) ?? []).sort((a, b) => b.updatedAt - a.updatedAt);
 export const saveConversation = (c: Conversation) => tx('conversations', 'readwrite', (s) => void s.put(c));
+export const saveConversations = (cs: Conversation[]) => tx('conversations', 'readwrite', (s) => { for (const c of cs) s.put(c); });
 export const deleteConversation = (id: string) => tx('conversations', 'readwrite', (s) => void s.delete(id));
 export const wipeConversations = () => tx('conversations', 'readwrite', (s) => void s.clear());
 
-export async function listPresets(): Promise<Preset[]> {
+export async function listPresets(lang: 'ja' | 'en' = 'ja'): Promise<Preset[]> {
   const custom = (await tx<Preset[]>('presets', 'readonly', (s) => s.getAll() as IDBRequest<Preset[]>)) ?? [];
-  return [...BUILTIN_PRESETS.map((b) => custom.find((c) => c.id === b.id) ?? b), ...custom.filter((c) => !BUILTIN_PRESETS.some((b) => b.id === c.id))];
+  const builtins = builtinPresets(lang);
+  return [...builtins.map((b) => custom.find((c) => c.id === b.id) ?? b), ...custom.filter((c) => !builtins.some((b) => b.id === c.id))];
 }
 export const savePreset = (p: Preset) => tx('presets', 'readwrite', (s) => void s.put(p));
 export const deletePreset = (id: string) => tx('presets', 'readwrite', (s) => void s.delete(id));

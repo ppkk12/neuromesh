@@ -13,9 +13,11 @@
             ▼                                                       │
      Cloudflare Worker ──▶ Durable Object「deepseek-v41-flash-uncensored」
                            ・オンラインワーカー登録（VRAM / RAM 申告・コンテキスト・heartbeat・異常切断検知）
+                           ・接続直後の 2 トークン疎通チェック（応答したワーカーだけが稼働プールに入る）
                            ・2 レーンのジョブキュー（クレジット保有者 = 優先 / 完全無料 = 空き枠・レート制限）
-                           ・トークンのストリーミング中継・キャンセル・ワーカー切断時の自動リキュー（続きから再開）
-                           ・クレジット計算（貸出時間 × 提供メモリ + 処理トークン数）・PC↔スマホのリンクコード
+                           ・トークンのストリーミング中継（遅いクライアントには送信窓で背圧）・キャンセル・
+                             ワーカー切断時の自動リキュー（続きから再開）
+                           ・クレジット計算（実際に生成したトークン × 実測速度が中心）・PC↔スマホのリンクコード
 ```
 
 - 利用者とワーカーは **互いの IP アドレスを知りません**（すべて Cloudflare 経由の WSS 中継）。NAT 越え・ポート開放不要で、スマホからも繋がります。
@@ -26,10 +28,15 @@
 ## 使う（チャット）
 
 公開 URL を開くだけです。トップに「オンラインワーカー数 / 待機キュー / 自分のクレジット」を表示します。
+UI は **日本語 / English**（初回はブラウザの言語に合わせ、ヘッダーの `JA / EN` で切り替え・記憶）、**ライト / ダーク / システム**のテーマ（macOS 風ダーク）に対応し、ホーム画面に追加すればアプリのように開きます（PWA マニフェスト）。
 
 - プリセット（汎用・コーディング・創作・ロールプレイ）とシステムプロンプトの保存・切り替え、**SillyTavern の PNG キャラカード**（`chara` / `ccv3`）読み込み
 - **リロール**、**返答の直接編集 → 続きを生成**、temperature / max_tokens / 推論（thinking）切り替え
-- 会話履歴はこの端末の IndexedDB だけに保存。**履歴をすべて消去**はワンクリック
+- DeepSeek の推論（`reasoning_content` / `<think>…</think>`）は折りたたみ表示。生成中は「思考中…」だけを小さく出し、クリックで開閉
+- コードブロックに言語ラベルとワンクリックコピー
+- 会話履歴はこの端末の IndexedDB だけに保存。**JSON で書き出し / 読み込み**（別端末への移行・バックアップ）、**履歴をすべて消去**はワンクリック
+- **自分の API（BYOK）**: プールのワーカーが 0 台のとき（または常に）、設定に登録した OpenAI 互換 API（Base URL + API キー + モデル）へブラウザから直接送って、この UI のままチャットできます。
+  キーはこのブラウザの localStorage にだけ保存され、NeuroMesh の Worker / Durable Object には一切送られません（相手の API が CORS を許可している必要があります）
 - クレジットカードの **PC ↔ スマホ同期**: PC でコード発行（QR 付き・5 分・1 回限り）→ スマホのカメラで QR を読むかコード入力。
   スマホの匿名トークンが PC のアカウントに紐付き、昼に PC ワーカーで稼いだクレジットを夜にスマホからそのまま使えます（PC のトークン自体は端末の外に出ません）。
 
@@ -82,12 +89,15 @@ node neuromesh-worker.mjs start ... --model <gguf> --rpc-peers 192.168.1.20:5005
 
 | | 計算 |
 |---|---|
-| 貸出 | 申告メモリ（VRAM + RAM、上限 1024 GiB）× 分 × 0.01。heartbeat が途切れた区間は最大 45 秒しか払わない。1 アカウントは同時刻を 1 回だけ |
-| 処理 | 他アカウントに生成したトークン: (completion + prompt × 0.25) / 1000。ワーカーの自己申告は DO が実際に中継した量で上限をかける |
-| 消費 | 優先キューのジョブは同じ式で残高から差し引き。残高 1 以上で優先キュー |
+| 処理（主） | 他アカウントに生成したトークン: (completion + prompt × 0.25) / 1000 × **速度係数**。速度係数は DO が中継した最初と最後の出力の間隔から測った tok/s ÷ 20（0.5〜1.5 に制限）。ワーカーの自己申告トークン数は DO が実際に中継した量で上限をかける |
+| 在席ボーナス（従） | 申告メモリ（上限 64 GiB で計算）× 分 × 0.0005（最大 約 1.9 / 時間）。疎通チェックに通ったワーカーだけ。heartbeat が途切れた区間は最大 45 秒しか払わない。1 アカウントは同時刻を 1 回だけ |
+| 消費 | 優先キューのジョブは (completion + prompt × 0.25) / 1000 を残高から差し引き。残高 1 以上で優先キュー |
 | 減衰 | 半減期 7 日 |
 
-無料キュー: 1 アカウント 1 件ずつ・毎分 1 件（バースト 3〜5）、同一 IP にも上限。申告メモリはクライアント申告なので複数台で稼ぐことは可能です（影響は優先順位に限られ、誰かを締め出すことはありません）。
+無料キュー: 1 アカウント 1 件ずつ・毎分 1 件（バースト 3〜5）、同一 IP にも上限。
+メモリはクライアント申告なので、稼ぎの中心は「実際に生成して中継されたトークン」と「実測速度」にしてあり、申告を盛っても在席ボーナスしか増えません（影響は優先順位に限られ、誰かを締め出すことはありません）。
+
+**堅牢性**: 登録直後に 2 トークンの疎通チェック（応答しないワーカーは 90 秒で切断）。受信が遅いクライアントには送信窓（256 KiB）で背圧をかけ、30 秒進まなければ安全に打ち切り（ワーカーには生成分を支払い）。ローカルの API ブリッジとワーカー CLI も送信バッファの上限で止めます。
 
 ## API ブリッジ（SillyTavern / Cline / Claude Code）
 
@@ -96,7 +106,8 @@ node neuromesh-worker.mjs serve --server https://<URL> --token <トークン> --
 ```
 
 - OpenAI 互換: `http://127.0.0.1:11435/v1`（`/v1/models`, `/v1/chat/completions`・stream・tools）· モデル名 `deepseek-v4.1-flash-uncensored`
-- Anthropic 互換: `ANTHROPIC_BASE_URL=http://127.0.0.1:11435`（`/v1/messages`・stream・tool_use、`/v1/messages/count_tokens`）
+- Anthropic 互換: `ANTHROPIC_BASE_URL=http://127.0.0.1:11435`（`/v1/messages`・stream・tool_use・extended thinking、`/v1/messages/count_tokens`）。
+  `thinking: {type: "enabled"}` で DeepSeek の推論を仕様どおりの `thinking` ブロック（`thinking_delta` → `signature_delta`）として返します
 - 既定は 127.0.0.1 のみで待ち受け。`--api-key` で鍵を要求できます。
 
 ## 開発
@@ -107,7 +118,8 @@ npm run build            # 型チェック + Web UI（dist/web）+ ワーカー 
 npm run build:exe        # この OS 向けの単一実行ファイル（Node SEA）→ dist/sea/neuromesh-<os>-<arch>
 npm test                 # ユニット（プロトコル・クレジット・スケジューラ・ハード診断・推奨・llama.cpp 選択・稼働ポリシー・レジューム DL…）
 npm run test:worker      # Durable Object を local workerd（wrangler dev）で: 優先キュー・クレジット・リンクコード・Device Pairing・リキュー・ゼロログ…
-npm run test:e2e         # CLI / ランチャー ⇄ workerd ⇄ ブラウザ（Edge/Chrome）: チャット・ペアリング・ダッシュボード・スマートアイドル・API ブリッジ
+npm run test:e2e         # CLI / ランチャー ⇄ workerd ⇄ ブラウザ（Edge/Chrome）: チャット・ペアリング・ダッシュボード・スマートアイドル・API ブリッジ・日英・ダーク・BYOK・バックアップ・OGP
+node tools/brand/render.mjs   # favicon / PWA アイコン / OGP 画像（1200×630）を再生成（ロゴ変更時のみ）
 npm run cf:dev           # ローカルで Worker + UI（http://127.0.0.1:8787）
 npm run deploy           # build → wrangler deploy -c worker/wrangler.toml
 ```
@@ -120,5 +132,6 @@ npm run deploy           # build → wrangler deploy -c worker/wrangler.toml
 | `src/web/` | Web UI |
 | `tests/` | unit / worker（workerd）/ e2e と llama-server 互換モック |
 | `tools/modal/` | Modal での実モデル検証スクリプト |
+| `tools/brand/` | ロゴから favicon・PWA アイコン・OGP 画像を描くスクリプト |
 
 ライセンス: MIT

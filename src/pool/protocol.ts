@@ -3,10 +3,16 @@
  * worker CLI in front of llama-server. The Durable Object sits in the middle: neither side ever sees the other's
  * address. Validators are pure and shared by every party.
  *
- *   client -> DO:  hello · chat · cancel · ping
+ *   client -> DO:  hello · chat · cancel · ack · ping
  *   DO -> client:  ready · queued · start · delta · requeued · done · error · credit · pong
  *   worker -> DO:  register · hb · delta · done · error
- *   DO -> worker:  registered · job · cancel · credit · error
+ *   DO -> worker:  registered · active · job · cancel · credit · error
+ *
+ * Flow control: a client that says `flow: true` in hello acknowledges the delta bytes it has read (`ack`, cumulative
+ * per job, at least every `ackBytes`); the DO keeps at most a window of unacknowledged output in flight, holds back
+ * (coalesces) the rest, and cuts off a job whose client stopped reading (error `slow_client`).
+ * Probe: right after `registered` the DO sends one tiny job (id `probe-…`, max_tokens 2); only a worker that answers
+ * it joins the active pool (`active`).
  */
 import { LIMITS } from './constants.js';
 
@@ -66,13 +72,15 @@ export interface CreditInfo {
 
 // ---- client <-> DO ------------------------------------------------------------------------------------------
 export type ClientToServer =
-  | { t: 'hello'; token: string; client?: 'web' | 'api' }
+  | { t: 'hello'; token: string; client?: 'web' | 'api'; flow?: boolean }
   | { t: 'chat'; id: string; messages: ChatMessage[]; params?: GenParams; continue?: boolean }
   | { t: 'cancel'; id: string }
+  /** cumulative delta bytes (UTF-8 of the c / r / tc payloads) read so far for job `id` */
+  | { t: 'ack'; id: string; n: number }
   | { t: 'ping' };
 
 export type ServerToClient =
-  | { t: 'ready'; credit: CreditInfo }
+  | { t: 'ready'; credit: CreditInfo; ackBytes?: number }
   | { t: 'queued'; id: string; lane: Lane; position: number; workers: number }
   | { t: 'start'; id: string }
   | { t: 'delta'; id: string; c?: string; r?: string; tc?: ToolCallDelta[] }
@@ -112,6 +120,8 @@ export interface JobForWorker {
 
 export type ServerToWorker =
   | { t: 'registered'; workerId: string; credit: CreditInfo; heartbeatMs: number }
+  /** the connection probe passed: user jobs follow */
+  | { t: 'active' }
   | JobForWorker
   | { t: 'cancel'; id: string }
   | { t: 'credit'; credit: CreditInfo }
@@ -241,6 +251,11 @@ export function checkToolDeltas(v: unknown): ToolCallDelta[] | undefined {
   }
   return out;
 }
+
+const enc = new TextEncoder();
+/** bytes a delta counts for in flow control (the DO and the client must agree) */
+export const deltaBytes = (c?: string, r?: string, tc?: ToolCallDelta[]): number =>
+  (c ? enc.encode(c).length : 0) + (r ? enc.encode(r).length : 0) + (tc ? enc.encode(JSON.stringify(tc)).length : 0);
 
 /** random url-safe id */
 export function randomId(bytes = 12): string {
