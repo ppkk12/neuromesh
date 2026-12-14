@@ -176,10 +176,12 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
     await page.locator('#settings .icon-btn').click();
     await page.fill('#prompt', '考えて');
     await page.press('#prompt', 'Enter');
+    // wait for the reply itself: settle() alone can pass before the request has even started streaming
+    await page.waitForFunction(() => [...document.querySelectorAll('.msg-ai .msg-body')].at(-1)?.textContent === '応答: 考えて');
     await settle();
     // reasoning_content is folded: a closed "思考プロセス" pill, opened on click
     const fold = page.locator('.msg-ai .reasoning').last();
-    expect(await fold.isVisible()).toBe(true);
+    await fold.waitFor({ state: 'visible' });
     expect(await fold.evaluate((e) => (e as HTMLDetailsElement).open)).toBe(false);
     expect(await fold.locator('summary').textContent()).toContain('思考プロセス');
     await fold.locator('summary').click();
