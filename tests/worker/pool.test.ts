@@ -24,7 +24,7 @@ d('PoolDO (workerd)', () => {
 
   it('serves the UI and reports an empty pool', async () => {
     const html = await (await fetch(`${BASE}/`)).text();
-    expect(html).toContain('DeepSeek V4.1 Flash');
+    expect(html).toContain('DeepSeek V4.1 Flash 1214');
     expect((await fetch(`${BASE}/neuromesh-worker.mjs`)).status).toBe(200);
     const s = await stats();
     expect(s).toMatchObject({ workers: 0, slots: 0, queue: { priority: 0, free: 0 } });
@@ -34,6 +34,9 @@ d('PoolDO (workerd)', () => {
   it('refuses a worker of another model', async () => {
     const w = track(new FakeWorker(token(), { model: 'Qwen3-8B-Q4_K_M.gguf' }));
     await expect(w.connect()).rejects.toThrow(/wrong_model/);
+    // the previous snapshot: the pool says 1214, so 1017 may not answer
+    const old = track(new FakeWorker(token(), { model: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf' }));
+    await expect(old.connect()).rejects.toThrow(/wrong_model/);
   });
 
   it('streams tokens client -> DO -> worker -> DO -> client without revealing ids or tokens', async () => {

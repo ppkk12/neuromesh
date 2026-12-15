@@ -81,7 +81,7 @@ d('E2E: worker CLI <-> DO (workerd) <-> browser UI / local OpenAI API', () => {
 
   it('OpenAI API bridge: models, non-stream, stream, tools', async () => {
     const models = (await (await fetch(`${api}/v1/models`)).json()) as { data: { id: string }[] };
-    expect(models.data[0]!.id).toBe('deepseek-v4.1-flash-uncensored');
+    expect(models.data[0]!.id).toBe('deepseek-v4.1-flash-1214-uncensored');
     const r = (await (await fetch(`${api}/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: '富士山' }] }) })).json()) as {
       choices: { message: { content: string }; finish_reason: string }[]; usage: { completion_tokens: number };
     };

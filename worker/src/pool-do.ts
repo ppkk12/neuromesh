@@ -660,7 +660,7 @@ export class PoolDO extends DurableObject<Env> {
       }
       const model = r.value.model.toLowerCase();
       if (!MODEL_ALIASES.some((a) => model.includes(a))) {
-        this.send(c, { t: 'error', code: 'wrong_model', message: `this pool serves ${MODEL_LABEL} only` });
+        this.send(c, { t: 'error', code: 'wrong_model', message: `this pool serves ${MODEL_LABEL} only; update the launcher and download the 1214 model` });
         return this.close(c, 1008, 'wrong model');
       }
       const { token, ...spec } = r.value;

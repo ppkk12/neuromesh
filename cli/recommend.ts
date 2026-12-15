@@ -99,7 +99,7 @@ export function recommend(h: Hardware): Recommendation {
     if (backend === 'cpu') notes.push('対応 GPU が見つからないため CPU で動かします。');
     return {
       plan: 'solo', modelId: solo.id, backend, usableGiB, vramGiB, models, notes,
-      summary: `この PC 1 台で ${solo.id === RECOMMENDED_MODELS[0]!.id ? '最高品質の' : '軽量版の'}モデルを動かせます。`,
+      summary: `この PC 1 台で ${solo.id === RECOMMENDED_MODELS[0]!.id ? '推奨' : '大容量版の'}モデルを動かせます。`,
     };
   }
   const light = models.reduce((a, m) => (m.backboneGiB < a.backboneGiB ? m : a));

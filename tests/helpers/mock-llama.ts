@@ -39,7 +39,7 @@ export const replyFor = (messages: { role: string; content: string }[]): string[
 };
 
 export async function startMockLlama(o: MockLlamaOptions = {}): Promise<MockLlama> {
-  const opts: MockLlamaOptions = { model: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf', ctx: 8192, slots: 2, tokenDelayMs: 5, healthy: true, ...o };
+  const opts: MockLlamaOptions = { model: 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf', ctx: 8192, slots: 2, tokenDelayMs: 5, healthy: true, ...o };
   const requests: Record<string, unknown>[] = [];
   const auths: (string | undefined)[] = [];
   let crashes = 0;

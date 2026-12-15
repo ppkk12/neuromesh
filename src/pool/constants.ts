@@ -3,13 +3,18 @@
  * web UI (pure constants, no I/O).
  */
 
-/** the single pool (Durable Object name) */
-export const POOL_ID = 'deepseek-v41-flash-uncensored';
+/** the single pool, as shown by the stats API */
+export const POOL_ID = 'deepseek-v41-flash-1214-uncensored';
+/** Durable Object name. It holds every credit balance, so it stays the same when the model is updated. */
+export const POOL_OBJECT = 'deepseek-v41-flash-uncensored';
 /** model id exposed through the OpenAI-compatible API (`/v1/models`) */
-export const MODEL_ID = 'deepseek-v4.1-flash-uncensored';
-export const MODEL_LABEL = 'DeepSeek V4.1 Flash Uncensored';
-/** ids a worker may announce in `register` (llama-server reports the GGUF file name; the CLI normalises it) */
-export const MODEL_ALIASES: readonly string[] = [MODEL_ID, POOL_ID, 'deepseek-v4.1-flash-1017', 'deepseek-v41-flash'];
+export const MODEL_ID = 'deepseek-v4.1-flash-1214-uncensored';
+export const MODEL_LABEL = 'DeepSeek-V4.1-Flash-1214 Uncensored';
+/**
+ * ids a worker may announce in `register` (llama-server reports the GGUF file name). Earlier snapshots (1017) are not
+ * accepted: the pool says 1214, so 1214 has to answer.
+ */
+export const MODEL_ALIASES: readonly string[] = [MODEL_ID, POOL_ID, 'deepseek-v4.1-flash-1214', 'deepseek-v41-flash-1214'];
 
 export interface ModelFile {
   /** path in the Hugging Face repo */
@@ -23,6 +28,8 @@ export interface RecommendedModel {
   /** short id (launcher config, dashboard) */
   id: string;
   repo: string;
+  /** pinned commit of the repo: files there have been replaced and removed before */
+  revision: string;
   /** first shard of the split, as saved locally (what to pass to llama-server -m) */
   file: string;
   /** backbone bytes: what has to sit in VRAM + RAM (the Engram table is mmapped and read on demand) */
@@ -33,42 +40,51 @@ export interface RecommendedModel {
   note: string;
 }
 
-const AB = 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS';
-const HH = 'DeepSeek-V4.1-Flash-1017-UD-IQ1_S';
+const REPO = 'AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF';
+const REVISION = '4f0023f5b4b80535cbcd73b75e12c07b648fca89';
+const XXS = 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K';
+const XS = 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-Engram-Q2_K';
 
-/** default guidance shown by the CLI, the launcher and the Contribute page (best quality first) */
+/**
+ * default guidance shown by the CLI, the launcher and the Contribute page (recommended first). Shard 3 is the Engram
+ * lookup table (a single tensor, per_layer_token_embd); the other shards are the backbone.
+ */
 export const RECOMMENDED_MODELS: readonly RecommendedModel[] = [
   {
-    id: 'abiray-iq2xxs',
-    repo: 'Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF',
-    file: `${AB}-00001-of-00006.gguf`,
-    backboneGB: 138.6,
-    sizeGB: 249.2,
+    id: 'atomic-1214-iq2xxs',
+    repo: REPO,
+    revision: REVISION,
+    file: `${XXS}-00001-of-00007.gguf`,
+    backboneGB: 138.4,
+    sizeGB: 222.9,
     files: [
-      { path: `${AB}-00001-of-00006.gguf`, bytes: 5_780_704 },
-      { path: `${AB}-00002-of-00006.gguf`, bytes: 39_661_282_624 },
-      { path: `${AB}-00003-of-00006.gguf`, bytes: 39_851_072_320 },
-      { path: `${AB}-00004-of-00006.gguf`, bytes: 39_111_455_584 },
-      { path: `${AB}-00005-of-00006.gguf`, bytes: 19_951_637_632 },
-      // llama.cpp opens the Engram lookup table as shard 6 of the split
-      { path: 'DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf', bytes: 110_595_290_816, saveAs: `${AB}-00006-of-00006.gguf` },
+      { path: `${XXS}-00001-of-00007.gguf`, bytes: 5_779_232 },
+      { path: `${XXS}-00002-of-00007.gguf`, bytes: 455_086_304 },
+      { path: `${XXS}-00003-of-00007.gguf`, bytes: 84_482_513_692 },
+      { path: `${XXS}-00004-of-00007.gguf`, bytes: 37_857_465_952 },
+      { path: `${XXS}-00005-of-00007.gguf`, bytes: 37_282_531_776 },
+      { path: `${XXS}-00006-of-00007.gguf`, bytes: 36_755_743_168 },
+      { path: `${XXS}-00007-of-00007.gguf`, bytes: 26_039_645_760 },
     ],
-    note: 'Best quality: backbone 138.6 GB (VRAM + RAM) + Engram lookup table 110.6 GB on disk (mmap, read on demand).',
+    note: 'Recommended: backbone 138.4 GB (VRAM + RAM) + Engram lookup table 84.5 GB on disk (shard 3, mmap, read on demand).',
   },
   {
-    id: 'huihui-ud-iq1s',
-    repo: 'huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF',
-    file: `${HH}-00001-of-00005.gguf`,
-    backboneGB: 122.4,
-    sizeGB: 233.0,
+    id: 'atomic-1214-iq2xs',
+    repo: REPO,
+    revision: REVISION,
+    file: `${XS}-00001-of-00007.gguf`,
+    backboneGB: 181.6,
+    sizeGB: 246.1,
     files: [
-      { path: `UD-IQ1_S/${HH}-00001-of-00005.gguf`, bytes: 5_780_896 },
-      { path: `UD-IQ1_S/${HH}-00002-of-00005.gguf`, bytes: 49_120_285_248 },
-      { path: `UD-IQ1_S/${HH}-00003-of-00005.gguf`, bytes: 48_899_707_008 },
-      { path: `UD-IQ1_S/${HH}-00004-of-00005.gguf`, bytes: 24_358_544_704 },
-      { path: `UD-IQ1_S/${HH}-00005-of-00005.gguf`, bytes: 110_595_290_592 },
+      { path: `${XS}-00001-of-00007.gguf`, bytes: 5_779_232 },
+      { path: `${XS}-00002-of-00007.gguf`, bytes: 455_086_304 },
+      { path: `${XS}-00003-of-00007.gguf`, bytes: 64_513_919_592 },
+      { path: `${XS}-00004-of-00007.gguf`, bytes: 48_206_071_360 },
+      { path: `${XS}-00005-of-00007.gguf`, bytes: 48_308_041_888 },
+      { path: `${XS}-00006-of-00007.gguf`, bytes: 47_699_866_560 },
+      { path: `${XS}-00007-of-00007.gguf`, bytes: 36_896_523_616 },
     ],
-    note: 'Lighter abliterated UD-IQ1_S: backbone 122.4 GB + Engram 110.6 GB (shard 5, mmap). Good for 2-3 PCs over llama.cpp RPC.',
+    note: 'Larger quant for PCs with plenty of memory: backbone 181.6 GB + Engram 64.5 GB (shard 3, mmap).',
   },
 ];
 

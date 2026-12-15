@@ -31,7 +31,7 @@ describe('llama-server adapter (against a compatible mock)', () => {
 
   it('reads health, model and context', async () => {
     expect(await llamaHealthy(m.url)).toBe(true);
-    expect(await llamaInfo(m.url)).toEqual({ model: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf', ctx: 4096, slots: 3, build: 'b13171-mock' });
+    expect(await llamaInfo(m.url)).toEqual({ model: 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf', ctx: 4096, slots: 3, build: 'b13171-mock' });
   });
 
   it('streams content, reasoning and usage', async () => {
@@ -155,10 +155,12 @@ describe('contribute commands', () => {
     const w = commandsFor('windows', 'https://pool.example/', 'TOKEN123');
     expect(w.download).toBe('iwr https://pool.example/neuromesh-worker.mjs -OutFile neuromesh-worker.mjs');
     expect(w.start).toContain('node neuromesh-worker.mjs start --server https://pool.example --token TOKEN123 --model');
-    expect(w.model).toContain('mklink /H');
+    // only the recommended quant, at the pinned commit (the repo holds over 1 TB of others)
+    expect(w.model).toMatch(/^hf download AtomicChat\/\S+ --revision [0-9a-f]{40} --include "DeepSeek-V4\.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-\*" --local-dir "\$HOME\\models\\[\w.-]+"$/);
     const l = commandsFor('linux', 'https://pool.example', 'T');
     expect(l.download).toBe('curl -fsSLo neuromesh-worker.mjs https://pool.example/neuromesh-worker.mjs');
-    expect(l.model).toContain('ln -s DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf');
+    expect(l.model).toContain('--local-dir ~/models/DeepSeek-V4.1-Flash-1214-Uncensored');
+    expect(l.start).toContain('--model ~/models/DeepSeek-V4.1-Flash-1214-Uncensored/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf');
     expect(l.serve).toBe('node neuromesh-worker.mjs serve --server https://pool.example --token T --port 11435');
     expect(detectOs('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')).toBe('windows');
     expect(detectOs('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)')).toBe('mac');

@@ -1,6 +1,6 @@
 /**
  * NeuroMesh v2 Worker: serves the web UI (static assets) and routes the pool API to ONE Durable Object
- * (`PoolDO`, name = POOL_ID). Users and workers only ever talk to Cloudflare: neither learns the other's address.
+ * (`PoolDO`, name = POOL_OBJECT). Users and workers only ever talk to Cloudflare: neither learns the other's address.
  *
  *   GET  /api/health                      ok
  *   GET  /api/pool                        online workers, slots, queue lengths (no auth)
@@ -20,7 +20,7 @@
  * Zero-log: nothing here or in the Durable Object writes prompts, outputs or tokens to logs or storage
  * (`observability` is off in wrangler.toml; the DO stores only token hashes, balances and link codes).
  */
-import { POOL_ID } from '../../src/pool/constants.js';
+import { POOL_OBJECT } from '../../src/pool/constants.js';
 import { PoolDO } from './pool-do.js';
 
 export { PoolDO };
@@ -66,7 +66,7 @@ export default {
     if (p === '/api/health') return new Response('ok', { headers: { 'content-type': 'text/plain', ...SECURITY_HEADERS } });
     if (p.startsWith('/api/') || p === '/ws/client' || p === '/ws/worker') {
       if (p.startsWith('/api/__test/') && env.TEST_MODE !== '1') return new Response('not found', { status: 404 });
-      const stub = env.POOL.get(env.POOL.idFromName(POOL_ID));
+      const stub = env.POOL.get(env.POOL.idFromName(POOL_OBJECT));
       const fwd = new Request(`https://pool${p}${url.search}`, req);
       // client address for the free-lane rate limit only (kept in memory, never stored)
       fwd.headers.set('x-nm-ip', req.headers.get('cf-connecting-ip') ?? 'local');

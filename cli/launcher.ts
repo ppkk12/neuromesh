@@ -289,7 +289,7 @@ export class Launcher {
         this.o.log(`llama.cpp ${pick.tag} (${pick.backend}) ready`);
       }
       const dir = this.modelDir(m.id);
-      const items = m.files.map((f) => ({ name: f.saveAs ?? path.basename(f.path), url: hfUrl(m.repo, f.path), dest: path.join(dir, f.saveAs ?? path.basename(f.path)), bytes: f.bytes }));
+      const items = m.files.map((f) => ({ name: f.saveAs ?? path.basename(f.path), url: hfUrl(m.repo, f.path, m.revision), dest: path.join(dir, f.saveAs ?? path.basename(f.path)), bytes: f.bytes }));
       const left = items.reduce((a, it) => {
         let have = 0;
         try { have = statSync(it.dest).size; } catch { try { have = statSync(`${it.dest}.part`).size; } catch { /* none */ } }

@@ -86,7 +86,7 @@ export class FakeWorker {
       this.closeCode = ev.code;
       if (this.hb) clearInterval(this.hb);
     };
-    this.send({ t: 'register', token: this.tok, model: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf', vramGiB: 24, ramGiB: 76, ctx: 8192, slots: 1, version: 'test', ...this.spec });
+    this.send({ t: 'register', token: this.tok, model: 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf', vramGiB: 24, ramGiB: 76, ctx: 8192, slots: 1, version: 'test', ...this.spec });
     const reg = await until(() => this.msgs.find((m) => m.t === 'registered' || m.t === 'error'), 'registered');
     if (reg.t !== 'registered') throw new Error(`register failed: ${JSON.stringify(reg)}`);
     if (opts.heartbeat !== false) this.hb = setInterval(() => this.send({ t: 'hb', ok: true }), 700);

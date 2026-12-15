@@ -1,7 +1,7 @@
 {
   "name": "neuromesh",
   "version": "2.1.0",
-  "description": "Free distributed pool for DeepSeek-V4.1-Flash-1017 Uncensored: native llama.cpp workers, Cloudflare Durable Objects WSS relay, web chat UI",
+  "description": "Free distributed pool for DeepSeek-V4.1-Flash-1214 Uncensored: native llama.cpp workers, Cloudflare Durable Objects WSS relay, web chat UI",
   "license": "MIT",
   "type": "module",
   "private": true,

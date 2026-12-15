@@ -78,7 +78,7 @@ Worker (lend this PC, advanced):
 
 API bridge (SillyTavern / Cline / Claude Code):
   neuromesh-worker serve --token <credit token> [--port 11435] [--host 127.0.0.1] [--api-key <key>]
-    OpenAI:    base URL http://127.0.0.1:11435/v1   model deepseek-v4.1-flash-uncensored
+    OpenAI:    base URL http://127.0.0.1:11435/v1   model deepseek-v4.1-flash-1214-uncensored
     Anthropic: ANTHROPIC_BASE_URL=http://127.0.0.1:11435
 
 RPC helper (an extra PC that only lends memory to another PC's llama-server):
@@ -91,9 +91,8 @@ Zero-log: prompts and outputs are never printed or saved by this program.`;
 function printModels(): void {
   console.log(`Recommended ${MODEL_LABEL} GGUF builds (mainline llama.cpp b12017+):\n`);
   for (const m of RECOMMENDED_MODELS) {
-    console.log(`  ${m.repo}  (${m.sizeGB} GB download, ${m.backboneGB} GB in memory)\n    ${m.note}\n    llama-server -m ${m.file} --jinja --fit on\n`);
+    console.log(`  ${m.repo}  (${m.sizeGB} GB download, ${m.backboneGB} GB in memory)\n    ${m.note}\n    hf download ${m.repo} --revision ${m.revision} --include "${m.file.replace(/-\d{5}-of-\d{5}\.gguf$/, '-*')}" --local-dir ./DeepSeek-V4.1-Flash-1214\n    llama-server -m ./DeepSeek-V4.1-Flash-1214/${m.file} --jinja --fit on\n`);
   }
-  console.log('  download:  hf download <repo> --local-dir ./DeepSeek-V4.1');
 }
 
 async function main(argv: string[]): Promise<void> {

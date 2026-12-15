@@ -1,6 +1,6 @@
-# NeuroMesh v2 — DeepSeek V4.1 Flash Uncensored 無料分散プール
+# NeuroMesh v2 — DeepSeek-V4.1-Flash-1214 Uncensored 無料分散プール
 
-**DeepSeek-V4.1-Flash-1017 Uncensored（748B MoE）一択**の、有志の PC が持ち寄った GPU / RAM で動く無料の推論プールです。
+**DeepSeek-V4.1-Flash-1214 Uncensored（748B MoE）一択**の、有志の PC が持ち寄った GPU / RAM で動く無料の推論プールです。
 ログイン不要。チャットはブラウザ（スマホ可）、計算は mainline **llama.cpp** を裏で動かすネイティブ・ワーカー CLI が担当します。
 
 ![チャット](docs/screenshot-chat.png)
@@ -65,16 +65,20 @@ Web UI の「GPU を貸す」で OS を自動判定し、次の 2 つを出し�
 ```bash
 curl -fsSLo neuromesh-worker.mjs https://<プールの URL>/neuromesh-worker.mjs        # 単一ファイル・依存なし
 node neuromesh-worker.mjs models                                                     # 推奨 GGUF
-node neuromesh-worker.mjs start --server https://<URL> --token <トークン> --model ~/models/DeepSeek-V4.1-Uncensored/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf
+node neuromesh-worker.mjs start --server https://<URL> --token <トークン> --model ~/models/DeepSeek-V4.1-Flash-1214-Uncensored/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf
 node neuromesh-worker.mjs start --server https://<URL> --token <トークン> --llama-url http://127.0.0.1:8080   # 起動済み llama-server を使う
 ```
 
 推奨モデル:
 
-| リポジトリ | サイズ | 備考 |
+| 量子化 | サイズ | 備考 |
 |---|---|---|
-| `Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF`（既定） | 本体 138.6 GB + Engram 110.6 GB | Engram は shard 6 としてリンクし mmap でオンデマンド参照 |
-| `huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF`（UD-IQ1_S） | 本体 122.4 GB + Engram 110.6 GB（shard 5） | 本体が小さく、複数 PC の RPC 構成向き |
+| `IQ2_XXS-Engram-Q3_K`（既定） | 本体 138.4 GB + Engram 84.5 GB（計 222.9 GB） | VRAM + RAM の合計 約 160 GB 以上が目安 |
+| `IQ2_XS-Engram-Q2_K` | 本体 181.6 GB + Engram 64.5 GB（計 246.1 GB） | メモリに余裕のある PC 向け |
+
+どちらも [`AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF)（MIT・ログイン不要）の 7 分割 GGUF です。
+Engram（shard 3）は mmap でオンデマンド参照します。配布元でファイルの入れ替えがあったため、ランチャーも手動コマンドもコミット `4f0023f5` に固定して取得します。
+1017 のワーカーはプールに参加できません（`wrong_model`）。以前のランチャーを使っている場合は、最新版に更新して 1214 をダウンロードしてください。
 
 **複数台の PC で 1 つの DeepSeek を組む**（llama.cpp RPC・信頼できる LAN 内のみ。RPC には認証がありません）:
 
@@ -105,7 +109,7 @@ node neuromesh-worker.mjs start ... --model <gguf> --rpc-peers 192.168.1.20:5005
 node neuromesh-worker.mjs serve --server https://<URL> --token <トークン> --port 11435
 ```
 
-- OpenAI 互換: `http://127.0.0.1:11435/v1`（`/v1/models`, `/v1/chat/completions`・stream・tools）· モデル名 `deepseek-v4.1-flash-uncensored`
+- OpenAI 互換: `http://127.0.0.1:11435/v1`（`/v1/models`, `/v1/chat/completions`・stream・tools）· モデル名 `deepseek-v4.1-flash-1214-uncensored`
 - Anthropic 互換: `ANTHROPIC_BASE_URL=http://127.0.0.1:11435`（`/v1/messages`・stream・tool_use・extended thinking、`/v1/messages/count_tokens`）。
   `thinking: {type: "enabled"}` で DeepSeek の推論を仕様どおりの `thinking` ブロック（`thinking_delta` → `signature_delta`）として返します
 - 既定は 127.0.0.1 のみで待ち受け。`--api-key` で鍵を要求できます。
@@ -131,7 +135,7 @@ npm run deploy           # build → wrangler deploy -c worker/wrangler.toml
 | `cli/` | ランチャー（launch: ダッシュボード・ペアリング・診断・自動取得・稼働モード）とワーカー CLI（start / serve / rpc / models）、`sea.mjs`（単一実行ファイル） |
 | `src/web/` | Web UI |
 | `tests/` | unit / worker（workerd）/ e2e と llama-server 互換モック |
-| `tools/modal/` | Modal での実モデル検証スクリプト |
+| `tools/modal/` | Modal（H200）での実モデル検証スクリプト。1017 実測（1214 と同アーキテクチャ）で、1214 では未実測 |
 | `tools/brand/` | ロゴから favicon・PWA アイコン・OGP 画像を描くスクリプト |
 
 ライセンス: MIT

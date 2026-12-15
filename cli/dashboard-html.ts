@@ -94,7 +94,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
 <body>
 <header>
   <div class="logo"><svg viewBox="0 0 128 128" width="24" height="24" aria-hidden="true" style="flex:none"><rect width="128" height="128" rx="28" style="fill:var(--logo-bg)"/><g transform="translate(14 14)"><path d="M25 37a25 25 0 1 0 50 0a25 25 0 1 0 -50 0M37.99 59.5a25 25 0 1 0 50 0a25 25 0 1 0 -50 0M12.01 59.5a25 25 0 1 0 50 0a25 25 0 1 0 -50 0" fill="none" stroke-width="9.5" style="stroke:var(--logo-fg)"/><path d="M48.98 61.98A25 25 0 0 1 29.51 51.32M72.65 26.41A25 25 0 0 1 72.14 48.61M41.87 46.13A25 25 0 0 1 60.83 34.59M60.83 84.41A25 25 0 0 1 41.87 72.87M59.15 47.89A25 25 0 0 1 59.66 70.09M16.52 45.18A25 25 0 0 1 35.99 34.52" fill="none" stroke-width="14.5" style="stroke:var(--logo-bg)"/><path d="M50.48 62A25 25 0 0 1 28.69 50.07M71.97 25.08A25 25 0 0 1 71.41 49.91M41.1 47.42A25 25 0 0 1 62.33 34.51M62.33 84.49A25 25 0 0 1 41.1 71.58M58.42 46.59A25 25 0 0 1 58.98 71.42M15.7 46.43A25 25 0 0 1 37.49 34.5" fill="none" stroke-width="9.5" style="stroke:var(--logo-fg)"/></g></svg><span data-i18n="title">NeuroMesh ランチャー</span></div>
-  <span class="pill" id="model-pill">DeepSeek V4.1 Flash Uncensored</span>
+  <span class="pill" id="model-pill">DeepSeek-V4.1-Flash-1214 Uncensored</span>
   <span class="spacer"></span>
   <span class="pill"><span class="dot" id="pool-dot"></span><span id="pool-text" data-i18n="pool.connecting">プールに接続中…</span></span>
   <button class="lang" id="lang" type="button" data-i18n-aria="lang.toggle"><span data-l="ja">JA</span><span data-l="en">EN</span></button>
@@ -186,7 +186,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
     <div class="row"><button class="btn primary" id="open-chat" data-i18n="int.open">チャットを開く（クレジット連携済み）</button></div>
     <h3 data-i18n="int.st">SillyTavern に繋ぐ</h3>
     <div class="code"><span id="st-url"></span><button class="btn" data-copy="st-url" data-i18n="copy">コピー</button></div>
-    <p class="note" data-i18n-html="int.stNote">API: Chat Completion → Custom (OpenAI-compatible)、Model: <code>deepseek-v4.1-flash-uncensored</code></p>
+    <p class="note" data-i18n-html="int.stNote">API: Chat Completion → Custom (OpenAI-compatible)、Model: <code>deepseek-v4.1-flash-1214-uncensored</code></p>
     <div class="row"><button class="btn" id="test" data-i18n="int.test">接続テスト</button><span class="note" id="test-out"></span></div>
     <h3 data-i18n="int.cc">Claude Code に繋ぐ</h3>
     <div class="code"><span id="cc-cmd"></span><button class="btn" data-copy="cc-cmd" data-i18n="copy">コピー</button></div>
@@ -215,7 +215,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
       'save': '保存', 'llama.err': 'llama-server のエラー', 'qr.h': 'スマホ同期', 'qr.sub': 'スマホで読み取ると、同じクレジットでベッドから優先キューを使えます。', 'qr.make': 'QR を表示',
       'qr.exp': '5 分間・1 回だけ有効です。スマホのカメラで読み取ってください。',
       'int.h': 'ワンクリック連携', 'int.chat': 'ブラウザでチャット', 'int.open': 'チャットを開く（クレジット連携済み）', 'int.st': 'SillyTavern に繋ぐ',
-      'int.stNote': 'API: Chat Completion → Custom (OpenAI-compatible)、Model: <code>deepseek-v4.1-flash-uncensored</code>', 'int.test': '接続テスト', 'int.cc': 'Claude Code に繋ぐ',
+      'int.stNote': 'API: Chat Completion → Custom (OpenAI-compatible)、Model: <code>deepseek-v4.1-flash-1214-uncensored</code>', 'int.test': '接続テスト', 'int.cc': 'Claude Code に繋ぐ',
       'copy': 'コピー', 'copied': 'コピー済み', 'quit': 'ランチャーを終了', 'quit.confirm': 'ランチャーを終了しますか？（貸出も API ブリッジも止まります）',
       'state.off': 'オフ', 'state.waiting': '待機中', 'state.loading': '読み込み中', 'state.on': '貸出中', 'state.error': 'エラー',
       'useOnly': '使う専用モード', 'setupWait': 'セットアップ待ち', 'useOnly.detail': 'この PC はモデルを載せるには小さめです。下の「ワンクリック連携」からプールを使えます。',
@@ -223,7 +223,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
       'launcher.down': 'ランチャーが停止しています', 'idle.na': 'この環境では無操作時間を取得できません（スケジュール / 手動をおすすめします）',
       'idle.now': '現在の無操作時間: {m} 分 {s} 秒', 'idle.fs': ' · 全画面アプリを検出中', 'none': 'なし', 'threads': ' スレッド',
       'hw.disk': '空きディスク', 'hw.backend': 'バックエンド', 'hw.usable': '使えるメモリ',
-      'm.best': 'Abiray IQ2_XXS（最高品質）', 'm.light': 'huihui UD-IQ1_S（軽量）', 'tag.ready': 'ダウンロード済み', 'tag.memOk': 'メモリ OK', 'tag.memRpc': 'メモリ不足（RPC で可）', 'tag.memNg': 'メモリ不足',
+      'm.best': '1214 IQ2_XXS（推奨）', 'm.light': '1214 IQ2_XS（大容量メモリ向け）', 'tag.ready': 'ダウンロード済み', 'tag.memOk': 'メモリ OK', 'tag.memRpc': 'メモリ不足（RPC で可）', 'tag.memNg': 'メモリ不足',
       'tag.diskOk': 'ディスク OK', 'tag.diskNg': 'ディスク不足', 'm.sub': '{repo} · ダウンロード {dl} GB · メモリに載る部分 {mem} GB',
       'llama.ok': 'llama.cpp {tag}（{backend}）導入済み', 'llama.auto': 'llama.cpp は自動で取得します',
       'setup.anyway': 'それでもダウンロードする', 'setup.go': 'このモデルで始める（自動ダウンロード）',
@@ -246,7 +246,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
       'save': 'Save', 'llama.err': 'llama-server error', 'qr.h': 'Phone sync', 'qr.sub': 'Scan with your phone to use the same credits (and the priority queue) from bed.', 'qr.make': 'Show QR',
       'qr.exp': 'Single use, valid for 5 minutes. Scan it with your phone camera.',
       'int.h': 'One-click integrations', 'int.chat': 'Chat in the browser', 'int.open': 'Open chat (credits linked)', 'int.st': 'Connect SillyTavern',
-      'int.stNote': 'API: Chat Completion → Custom (OpenAI-compatible), Model: <code>deepseek-v4.1-flash-uncensored</code>', 'int.test': 'Test connection', 'int.cc': 'Connect Claude Code',
+      'int.stNote': 'API: Chat Completion → Custom (OpenAI-compatible), Model: <code>deepseek-v4.1-flash-1214-uncensored</code>', 'int.test': 'Test connection', 'int.cc': 'Connect Claude Code',
       'copy': 'Copy', 'copied': 'Copied', 'quit': 'Quit launcher', 'quit.confirm': 'Quit the launcher? Lending and the local API bridge both stop.',
       'state.off': 'Off', 'state.waiting': 'Waiting', 'state.loading': 'Loading', 'state.on': 'Lending', 'state.error': 'Error',
       'useOnly': 'Use-only mode', 'setupWait': 'Needs setup', 'useOnly.detail': 'This PC is a bit small to host the model. You can still use the pool via the integrations below.',
@@ -254,7 +254,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
       'launcher.down': 'The launcher has stopped', 'idle.na': 'Idle time isn\'t available here (use Schedule or Manual)',
       'idle.now': 'Idle for {m} min {s} s', 'idle.fs': ' · full-screen app detected', 'none': 'none', 'threads': ' threads',
       'hw.disk': 'Free disk', 'hw.backend': 'Backend', 'hw.usable': 'Usable memory',
-      'm.best': 'Abiray IQ2_XXS (best quality)', 'm.light': 'huihui UD-IQ1_S (lighter)', 'tag.ready': 'Downloaded', 'tag.memOk': 'Fits memory', 'tag.memRpc': 'Too big (OK over RPC)', 'tag.memNg': 'Too big',
+      'm.best': '1214 IQ2_XXS (recommended)', 'm.light': '1214 IQ2_XS (for large memory)', 'tag.ready': 'Downloaded', 'tag.memOk': 'Fits memory', 'tag.memRpc': 'Too big (OK over RPC)', 'tag.memNg': 'Too big',
       'tag.diskOk': 'Disk OK', 'tag.diskNg': 'Not enough disk', 'm.sub': '{repo} · {dl} GB download · {mem} GB in memory',
       'llama.ok': 'llama.cpp {tag} ({backend}) installed', 'llama.auto': 'llama.cpp is downloaded automatically',
       'setup.anyway': 'Download anyway', 'setup.go': 'Start with this model (auto download)',
@@ -280,8 +280,8 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
     [/^モデルが選ばれていません$/, 'No model selected'],
     [/^llama\.cpp がまだありません（「このモデルで始める」で自動取得）$/, 'llama.cpp isn\'t installed yet ("Start with this model" fetches it)'],
     [/^モデルをダウンロードしてください$/, 'Download the model first'],
-    [/^この PC 1 台で ?最高品質の ?モデルを動かせます。$/, 'This PC can run the best-quality model on its own.'],
-    [/^この PC 1 台で ?軽量版の ?モデルを動かせます。$/, 'This PC can run the lighter model on its own.'],
+    [/^この PC 1 台で ?推奨モデルを動かせます。$/, 'This PC can run the recommended model on its own.'],
+    [/^この PC 1 台で ?大容量版の ?モデルを動かせます。$/, 'This PC can run the larger model on its own.'],
     [/^この PC だけではメモリが足りません（使える (\d+) GB \/ 必要 約 (\d+) GB）。LAN 内の PC と合体させるか、使う専用モードで使えます。$/, 'Not enough memory on this PC alone ($1 GB usable / ~$2 GB needed). Combine it with other PCs on your LAN, or use the pool in use-only mode.'],
     [/^この PC はモデルを載せるにはメモリが小さめです（使える (\d+) GB）。使う専用モードで快適に使えます。$/, 'This PC has too little memory to host the model ($1 GB usable). Use-only mode works great.'],
     [/^空きディスクが足りません（必要 約 (\d+) GB \/ 空き (\d+) GB）。容量を空けてからダウンロードしてください。$/, 'Not enough free disk (~$1 GB needed / $2 GB free). Free up space before downloading.'],
@@ -381,7 +381,7 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
       var el = document.createElement('div'); el.className = 'model'; el.setAttribute('role', 'radio'); el.tabIndex = 0;
       el.setAttribute('aria-checked', String(selected === m.id));
       var box = document.createElement('div');
-      var n = document.createElement('div'); n.className = 'n'; n.textContent = m.id === 'abiray-iq2xxs' ? T('m.best') : T('m.light');
+      var n = document.createElement('div'); n.className = 'n'; n.textContent = m.id === 'atomic-1214-iq2xxs' ? T('m.best') : T('m.light');
       var tg = function (txt, cls) { var x = document.createElement('span'); x.className = 'tag ' + (cls || ''); x.textContent = txt; n.appendChild(x); };
       if (m.ready) tg(T('tag.ready'), 'ok');
       if (fit) { tg(fit.fitsMemory ? T('tag.memOk') : s.rec.plan === 'rpc' ? T('tag.memRpc') : T('tag.memNg'), fit.fitsMemory ? 'ok' : 'ng'); tg(fit.fitsDisk ? T('tag.diskOk') : T('tag.diskNg'), fit.fitsDisk ? 'ok' : 'ng'); }
@@ -415,8 +415,8 @@ footer { max-width:1040px; margin:0 auto; padding:0 24px 32px; color:var(--text-
     // integrations
     $('st-url').textContent = s.apiBase;
     $('cc-cmd').textContent = s.hw && s.hw.os === 'windows'
-      ? '$env:ANTHROPIC_BASE_URL="' + s.anthropicBase + '"; $env:ANTHROPIC_AUTH_TOKEN="neuromesh"; $env:ANTHROPIC_MODEL="deepseek-v4.1-flash-uncensored"; $env:ANTHROPIC_SMALL_FAST_MODEL="deepseek-v4.1-flash-uncensored"; claude'
-      : 'ANTHROPIC_BASE_URL=' + s.anthropicBase + ' ANTHROPIC_AUTH_TOKEN=neuromesh ANTHROPIC_MODEL=deepseek-v4.1-flash-uncensored ANTHROPIC_SMALL_FAST_MODEL=deepseek-v4.1-flash-uncensored claude';
+      ? '$env:ANTHROPIC_BASE_URL="' + s.anthropicBase + '"; $env:ANTHROPIC_AUTH_TOKEN="neuromesh"; $env:ANTHROPIC_MODEL="deepseek-v4.1-flash-1214-uncensored"; $env:ANTHROPIC_SMALL_FAST_MODEL="deepseek-v4.1-flash-1214-uncensored"; claude'
+      : 'ANTHROPIC_BASE_URL=' + s.anthropicBase + ' ANTHROPIC_AUTH_TOKEN=neuromesh ANTHROPIC_MODEL=deepseek-v4.1-flash-1214-uncensored ANTHROPIC_SMALL_FAST_MODEL=deepseek-v4.1-flash-1214-uncensored claude';
     $('ver').textContent = 'neuromesh-worker ' + s.version + ' · ' + s.server;
   }
   function refresh() { return api('state').then(function (s) { S = s; render(); }).catch(function () { $('pool-text').textContent = T('launcher.down'); $('pool-dot').className = 'dot err'; }); }

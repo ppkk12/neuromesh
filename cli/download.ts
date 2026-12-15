@@ -298,6 +298,6 @@ export class Downloader {
 }
 
 /** Hugging Face file URL */
-export const hfUrl = (repo: string, file: string): string =>
-  `https://huggingface.co/${repo}/resolve/main/${file.split('/').map(encodeURIComponent).join('/')}`;
+export const hfUrl = (repo: string, file: string, revision = 'main'): string =>
+  `https://huggingface.co/${repo}/resolve/${revision}/${file.split('/').map(encodeURIComponent).join('/')}`;
 

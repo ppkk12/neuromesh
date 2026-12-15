@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { RECOMMENDED_MODELS } from '../../src/pool/constants.js';
+import { MODEL_ALIASES, RECOMMENDED_MODELS } from '../../src/pool/constants.js';
 import { DEFAULT_CONFIG, Store, sanitizeConfig } from '../../cli/config.js';
 import { ggufLayers, ggufMetadata } from '../../cli/gguf.js';
 import {
@@ -75,18 +75,20 @@ describe('hardware parsers', () => {
 });
 
 describe('recommendation', () => {
-  it('24 GB GPU + 192 GB RAM: solo with the best model (Abiray), CUDA', () => {
+  it('24 GB GPU + 192 GB RAM: solo with the recommended model, CUDA', () => {
     const r = recommend(hw({ gpus: [{ vendor: 'nvidia', name: 'RTX 4090', vramGiB: 24 }], ramGiB: 192 }));
     expect(r.plan).toBe('solo');
-    expect(r.modelId).toBe('abiray-iq2xxs');
+    expect(r.modelId).toBe('atomic-1214-iq2xxs');
     expect(r.backend).toBe('cuda');
-    expect(r.models.every((m) => m.fitsMemory && m.fitsDisk)).toBe(true);
+    // the larger quant needs more than 24 + 192 GB
+    expect(r.models.map((m) => m.fitsMemory)).toEqual([true, false]);
+    expect(r.models.every((m) => m.fitsDisk)).toBe(true);
   });
 
-  it('enough memory for the light model only -> huihui; too little disk is a warning, not a different plan', () => {
-    const r = recommend(hw({ gpus: [{ vendor: 'nvidia', name: 'RTX 3090', vramGiB: 24 }], ramGiB: 128, diskFreeGiB: 100 }));
+  it('too little disk is a warning, not a different plan', () => {
+    const r = recommend(hw({ gpus: [{ vendor: 'nvidia', name: 'RTX 3090', vramGiB: 24 }], ramGiB: 160, diskFreeGiB: 100 }));
     expect(r.plan).toBe('solo');
-    expect(r.modelId).toBe('huihui-ud-iq1s');
+    expect(r.modelId).toBe('atomic-1214-iq2xxs');
     expect(r.notes.join()).toContain('空きディスク');
   });
 
@@ -97,11 +99,11 @@ describe('recommendation', () => {
     expect(recommend(hw({ os: 'mac', arch: 'arm64', unified: true, ramGiB: 64 })).plan).toBe('rpc');
   });
 
-  it('12 GB GPU + 64 GB RAM: LAN RPC with one more PC; an 8 GB laptop: use-only', () => {
+  it('12 GB GPU + 64 GB RAM: LAN RPC with two more PCs; an 8 GB laptop: use-only', () => {
     const r = recommend(hw({ gpus: [{ vendor: 'nvidia', name: 'RTX 4070', vramGiB: 12 }], ramGiB: 64 }));
     expect(r.plan).toBe('rpc');
-    expect(r.modelId).toBe('huihui-ud-iq1s');
-    expect(r.models.find((m) => m.id === 'huihui-ud-iq1s')!.pcs).toBe(2);
+    expect(r.modelId).toBe('atomic-1214-iq2xxs');
+    expect(r.models.find((m) => m.id === 'atomic-1214-iq2xxs')!.pcs).toBe(3);
     const laptop = recommend(hw({ ramGiB: 8, gpus: [{ vendor: 'intel', name: 'Intel Iris Xe', vramGiB: 0 }], diskFreeGiB: 12 }));
     expect(laptop.plan).toBe('use');
     expect(laptop.backend).toBe('cpu');
@@ -122,6 +124,25 @@ describe('recommendation', () => {
     const n = nCpuMoeFor(129, 24, 43);
     expect(n).toBeGreaterThan(30);
     expect(n).toBeLessThanOrEqual(43);
+  });
+});
+
+describe('model list', () => {
+  it('1214 only, pinned, and the sizes shown match the files (shard 3 = Engram)', () => {
+    for (const m of RECOMMENDED_MODELS) {
+      const total = m.files.reduce((a, f) => a + f.bytes, 0);
+      expect(m.sizeGB).toBeCloseTo(total / 1e9, 1);
+      expect(m.backboneGB).toBeCloseTo((total - m.files[2]!.bytes) / 1e9, 1);
+      expect(m.files[0]!.path).toBe(m.file);
+      expect(m.files.map((f) => f.path)).toEqual(m.files.map((_, i) => m.file.replace('-00001-', `-0000${i + 1}-`)));
+      expect(m.revision).toMatch(/^[0-9a-f]{40}$/);
+      expect(MODEL_ALIASES.some((a) => m.file.toLowerCase().includes(a))).toBe(true);
+    }
+  });
+
+  it('a model id saved by an older release is dropped', () => {
+    expect(sanitizeConfig({ modelId: 'abiray-iq2xxs' }).modelId).toBe('');
+    expect(sanitizeConfig({ modelId: 'atomic-1214-iq2xs' }).modelId).toBe('atomic-1214-iq2xs');
   });
 });
 
@@ -262,7 +283,7 @@ describe('config, GGUF, idle parsers, presets, Contribute commands', () => {
   it('built-in presets say who the model is and never claim another vendor', () => {
     for (const p of BUILTIN_PRESETS) {
       expect(p.system.startsWith(IDENTITY_JA) || p.system.startsWith(IDENTITY_EN)).toBe(true);
-      expect(p.system).toContain('DeepSeek V4.1 Flash Uncensored');
+      expect(p.system).toContain('DeepSeek-V4.1-Flash-1214 Uncensored');
     }
     expect(IDENTITY_JA).toContain('GPT-4o');
   });

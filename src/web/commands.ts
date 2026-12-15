@@ -13,9 +13,9 @@ export interface Commands {
 }
 
 const M = RECOMMENDED_MODELS[0]!;
-const DIR = 'DeepSeek-V4.1-Uncensored';
-const ENGRAM = 'DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf';
-const SHARD6 = 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00006-of-00006.gguf';
+const DIR = 'DeepSeek-V4.1-Flash-1214-Uncensored';
+/** only this quant: the repo holds several (over 1 TB in total) */
+const SHARDS = M.file.replace(/-\d{5}-of-\d{5}\.gguf$/, '-*');
 
 export function commandsFor(os: Os, origin: string, token: string): Commands {
   const base = origin.replace(/\/+$/, '');
@@ -25,10 +25,7 @@ export function commandsFor(os: Os, origin: string, token: string): Commands {
     const model = `$HOME\\models\\${DIR}\\${M.file}`;
     return {
       download: `iwr ${base}/${cli} -OutFile ${cli}`,
-      model: [
-        `hf download ${M.repo} --local-dir $HOME\\models\\${DIR}`,
-        `cmd /c mklink /H "$HOME\\models\\${DIR}\\${SHARD6}" "$HOME\\models\\${DIR}\\${ENGRAM}"`,
-      ].join('\n'),
+      model: `hf download ${M.repo} --revision ${M.revision} --include "${SHARDS}" --local-dir "$HOME\\models\\${DIR}"`,
       start: `node ${cli} start ${common} --model "${model}"`,
       startExisting: `node ${cli} start ${common} --llama-url http://127.0.0.1:8080`,
       serve: `node ${cli} serve ${common} --port 11435`,
@@ -38,10 +35,7 @@ export function commandsFor(os: Os, origin: string, token: string): Commands {
   const model = `~/models/${DIR}/${M.file}`;
   return {
     download: `curl -fsSLo ${cli} ${base}/${cli}`,
-    model: [
-      `hf download ${M.repo} --local-dir ~/models/${DIR}`,
-      `ln -s ${ENGRAM} ~/models/${DIR}/${SHARD6}`,
-    ].join('\n'),
+    model: `hf download ${M.repo} --revision ${M.revision} --include "${SHARDS}" --local-dir ~/models/${DIR}`,
     start: `node ${cli} start ${common} --model ${model}`,
     startExisting: `node ${cli} start ${common} --llama-url http://127.0.0.1:8080`,
     serve: `node ${cli} serve ${common} --port 11435`,

@@ -39,7 +39,7 @@ ${bigRings}
 <div class="brand">${mark()}<span class="name">NeuroMesh</span></div>
 <h1><span>Run a</span> <em>748B</em> <span>DeepSeek on</span> pooled volunteer GPUs</h1>
 <p>Free chat · no sign-up · OpenAI &amp; Anthropic-compatible API</p>
-<div class="chips"><span class="chip">DeepSeek V4.1 Flash</span><span class="chip">llama.cpp</span><span class="chip">Lend your GPU, earn priority</span></div>
+<div class="chips"><span class="chip">DeepSeek V4.1 Flash 1214</span><span class="chip">llama.cpp</span><span class="chip">Lend your GPU, earn priority</span></div>
 </div></body></html>`;
 
 async function launch() {

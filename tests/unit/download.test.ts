@@ -182,5 +182,6 @@ describe('resumable downloader', () => {
 
   it('Hugging Face URLs', () => {
     expect(hfUrl('huihui-ai/Repo-GGUF', 'UD-IQ1_S/a b.gguf')).toBe('https://huggingface.co/huihui-ai/Repo-GGUF/resolve/main/UD-IQ1_S/a%20b.gguf');
+    expect(hfUrl('a/b', 'c.gguf', '4f0023f5')).toBe('https://huggingface.co/a/b/resolve/4f0023f5/c.gguf');
   });
 });

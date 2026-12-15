@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { modelById } from '../src/pool/constants.js';
 import { CREDIT_TOKEN_RE, newCreditToken } from '../src/pool/protocol.js';
 
 export type LendMode = 'smart' | 'schedule' | 'manual';
@@ -74,7 +75,8 @@ export function sanitizeConfig(input: unknown, base: LauncherConfig = DEFAULT_CO
     if (typeof s.from === 'string' && TIME_RE.test(s.from)) c.schedule.from = s.from;
     if (typeof s.to === 'string' && TIME_RE.test(s.to)) c.schedule.to = s.to;
   }
-  if (typeof i.modelId === 'string' && /^[a-z0-9-]{0,40}$/.test(i.modelId)) c.modelId = i.modelId;
+  // an id from an older release (a model the pool no longer serves) is dropped, so the launcher recommends again
+  if (typeof i.modelId === 'string' && (i.modelId === '' || modelById(i.modelId))) c.modelId = i.modelId;
   if (typeof i.llamaUrl === 'string' && (i.llamaUrl === '' || /^https?:\/\/[^\s]+$/.test(i.llamaUrl))) c.llamaUrl = i.llamaUrl.replace(/\/+$/, '');
   if (Array.isArray(i.rpcPeers)) c.rpcPeers = i.rpcPeers.filter((p): p is string => typeof p === 'string' && /^[\w.-]+:\d{1,5}$/.test(p)).slice(0, 16);
   c.ctx = num(i.ctx, 1024, 262144) ?? c.ctx;

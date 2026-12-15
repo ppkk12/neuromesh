@@ -1,5 +1,6 @@
 """
 Real-model check of DeepSeek-V4.1-Flash-1017 Uncensored (GSQ-RCO IQ2_XXS) on Modal with mainline llama.cpp.
+The figures below were measured with 1017. The pool now serves 1214 (same architecture), which was not measured here.
 
 Cost control (every function has a hard timeout, so the worst case is bounded):
   1. download  - CPU only (4 cores, 16 GiB), <= 45 min  -> measured 12 min, ~ $0.07
